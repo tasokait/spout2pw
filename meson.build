@@ -89,6 +89,9 @@ windows_compiler_args = [
     '-mcx16', '-fno-strict-aliasing', '-ffunction-sections'
 ] + wine_include_args
 
+#D3DKMTEscape can be linked against gdi32 and dxgi and because of spoutdxtoc static linking, linking against dxgi gonna happen, and D3DKMTEscape through dxgi path is stubbed so for making sure that it links against gdi32, the address of gdi32 needs to be appended as dependency so linking against it goes before linking against dxgi.
+gdi32 = declare_dependency(link_args:[join_paths(wine_lib_paths[0], 'libgdi32.a')])
+
 windows_link_args = [
   '-static-libgcc',
   '-static-libstdc++',
@@ -153,7 +156,7 @@ spout2pw_bin = executable(
   name_prefix: '',
   c_args: windows_compiler_args,
   link_args: windows_link_args,
-  dependencies: [windows_deps],
+  dependencies: [gdi32,windows_deps],
   win_subsystem: 'console',
 )
 
@@ -173,6 +176,7 @@ spout2pw_dll = shared_library(
   c_args: windows_compiler_args,
   link_args: windows_link_args,
   dependencies: [
+    gdi32,
     c.find_library('ntdll', dirs: wine_lib_paths),
     c.find_library('winecrt0', dirs: wine_lib_paths),
   ],

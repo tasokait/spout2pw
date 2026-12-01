@@ -51,6 +51,8 @@ struct receiver_params {
 
 WINE_DEFAULT_DEBUG_CHANNEL(spout2pw);
 
+typedef enum {WINE_VER_CHECK} env_check;
+
 struct source_info {
     uint64_t resource_size;
     uint32_t flags;

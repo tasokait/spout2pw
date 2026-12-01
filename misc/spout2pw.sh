@@ -475,7 +475,10 @@ prepare_proton() {
 setup_env() {
     case "$version" in
         "Wine 10."*)
-        export SPOUT2PW_WINE10=1
+        export SPOUT2PW_WINE_BACKWARDS=10
+    ;;
+        "Wine 11."*)
+        export SPOUT2PW_WINE_BACKWARDS=11
     ;;
     *)
     ;;

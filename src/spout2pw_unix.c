@@ -75,7 +75,7 @@
     ((PFN_##_id)(vkGetInstanceProcAddr(instance, #_id)))
 static struct startup_params startup_params = {0};
 struct funnel_ctx *funnel;
-char *wine10;
+char *wine_ver;
 struct source {
     void *receiver;
     struct funnel_stream *stream;
@@ -1880,7 +1880,7 @@ static NTSTATUS _teardown(void *args) {
 }
 
 __attribute__((constructor)) static void initenv(){
-    wine10 = getenv("SPOUT2PW_WINE10");
+    wine_ver = getenv("SPOUT2PW_WINE_BACKWARDS");
 }
 
 static NTSTATUS _getenv(void *args) {
@@ -1889,8 +1889,8 @@ static NTSTATUS _getenv(void *args) {
     struct getenv_params *params = args;
     WINE_TRACE("Env triggered by PE side with value of %i\n",params->var);
     switch(params->var){
-        case 10:
-            params->val = wine10;
+        case WINE_VER_CHECK:
+            params->val = wine_ver;
             break;
         default:
             params->val = 0;
