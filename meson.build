@@ -59,20 +59,6 @@ spoutdxtoc_dep = spoutdxtoc_proj.get_variable('spoutdxtoc_dep')
 
 ifpwstatic = get_option('libpipewire_static')
 
-libfunnel_proj = subproject(
-  'libfunnel',
-  default_options: [
-    'native=true',
-    'test_apps=false',
-    'egl=false',
-    'default_library=static',
-    'static_pipewire=' + ifpwstatic.to_string(),
-  ]
-)
-
-funnel = libfunnel_proj.get_variable('funnel')
-funnel_vk = libfunnel_proj.get_variable('funnel_vk')
-
 windows_src = [
   'src/spout2pw.c',
   'src/global.c',
@@ -139,8 +125,6 @@ vulkan = dependency('vulkan', native: true)
 spa = dependency('libspa-0.2', native: true)
 
 unix_deps = [
-  funnel,
-  funnel_vk,
   vulkan,
   pipewire,
   spa,

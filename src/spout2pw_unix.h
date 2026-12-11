@@ -58,11 +58,22 @@ struct source_info {
     uint32_t flags;
     uint32_t width;
     uint32_t height;
+    uint32_t fps;
     uint32_t format;
     uint32_t usage;
     uint32_t bind_flags;
     int32_t opaque_fd;
+    int32_t dma_buf_fd;
+    int offset;
+    uint64_t modifier;
+    int stride;
     uintptr_t kmt_handle;
+    volatile uint32_t *changed; //for signaling to unix side if the texture is changed
+};
+
+struct receiver_check_ret {
+    int changed;
+    struct source_info newinfo;
 };
 
 #define FRAME_IS_NEW (1 << 0)
@@ -90,8 +101,6 @@ struct pw_consumer_shared{
 };
 
 struct startup_params {
-    UINT64 lock_texture;
-    UINT64 unlock_texture;
     UINT64 create_spout_sender;
     UINT64 destroy_spout_sender;
     char *error_msg;
@@ -100,7 +109,7 @@ struct startup_params {
 struct create_source_params {
     const char *sender_name;
     void *receiver;
-    struct source_info info;
+    struct source_info *info;
 
     // return
     void *ret_source;
@@ -125,10 +134,7 @@ struct reqid_params {
 enum spout2pw_funcs {
     unix_getenv,
     unix_startup,
-    unix_teardown,
     unix_create_source,
-    unix_run_source,
-    unix_update_source,
     unix_destroy_source,
     unix_initpw,
     unix_get_d3dkmt_reqid,

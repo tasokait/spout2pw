@@ -18,8 +18,6 @@
 #include <spa/param/format-utils.h>
 #include <spa/param/peer.h>
 #include <spa/param/peer-utils.h>
-#include <funnel-vk.h>
-#include <funnel.h>
 #include <drm/drm_fourcc.h>
 
 #include "spout2pw_unix.h"
@@ -74,26 +72,55 @@
 #define GET_EXTENSION_FUNCTION(_id)                                            \
     ((PFN_##_id)(vkGetInstanceProcAddr(instance, #_id)))
 static struct startup_params startup_params = {0};
-struct funnel_ctx *funnel;
 char *wine_ver;
-struct source {
-    void *receiver;
-    struct funnel_stream *stream;
-    VkCommandBuffer commandBuffer;
-    VkDeviceMemory mem;
-    VkImage image;
+char *driver_legacy;
 
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
+struct vkctx{
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queueFamilyIndex;
+    VkCommandPool commandPool;
+    uint32_t preferredMemoryTypeBits;
+    PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR;
+    PFN_vkGetImageMemoryRequirements2KHR vkGetImageMemoryRequirements2KHR;
+    PFN_vkGetMemoryFdKHR vkGetMemoryFdKHR;
+    PFN_vkGetImageDrmFormatModifierPropertiesEXT vkGetImageDrmFormatModifierPropertiesEXT;
+
+    VkCommandBuffer cmbuf;
+    VkImageMemoryBarrier barriers[2];
+    VkImageMemoryBarrier after;
+    VkSubmitInfo submitInfo;
+    VkFence fence;
+
+    VkImage pwimage;
+    VkDeviceMemory pwmemory;
+
+    VkDeviceMemory dxmemory;
+    VkImage dximage;
+};
+
+struct producer_ctx {
+    void *receiver;
+    struct source_info *info;
+    struct pw_stream *stream;
+    struct spa_video_info_raw format;
+    struct pw_buffer *buffer;
+    struct pw_main_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct spa_source *reneg_event;
+    struct spa_source *quit_event;
+
+    //DXVK does not advertise VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT on shared vulkan objects, so driver metadata is not possible to be exported to do true no-copy
+    struct vkctx vk;
+    bool is_active;
+    bool buffer_configured;
+    bool is_streaming;
+    bool is_destroying;
     bool quit;
-    struct source_info info;
-    int cur_fd;
-    uint32_t width;
-    uint32_t height;
     bool update;
     bool dead;
 };
-
 typedef UINT D3DKMT_HANDLE;
 struct d3dkmt_object
 {
@@ -111,17 +138,7 @@ struct pw_consumer {
     struct spa_hook stream_listener;
     struct spa_video_info_raw format;
     //obs only exports with opengl modifier, in which modifiers are not supported by winevulkan driver atm, so there is no way to translate this into directx, so the best way atm, is to get both dx and pw vulkan images, and do a gpu copy from pwimage into dximage.
-    VkImage pwimage;
-    VkDeviceMemory pwmemory;
-    VkImage dximage;
-    VkDeviceMemory dxmemory;
-    VkCommandBuffer cmbuf;
-    VkImageMemoryBarrier barriers[2];
-    VkImageMemoryBarrier after;
-    VkImageCopy region;
-    VkSubmitInfo submitInfo;
-    VkFence fence;
-    VkQueue queue;
+    struct vkctx vk;
     bool is_initialized;
     bool is_destroying;
     bool is_changed;
@@ -218,34 +235,44 @@ static VkFormat spa_to_vk(enum spa_video_format spa){
             return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
 }
-static struct lock_texture_return *lock_texture(void *receiver) {
-    void *ret_ptr;
-    ULONG ret_len;
-    struct receiver_params params = {
-        .dispatch = {.callback = startup_params.lock_texture},
-        .receiver = receiver,
-    };
-    TRACE("params=%p/%p receiver=%p\n", &params, &params.dispatch, receiver);
 
-    if (KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,
-                               &ret_len))
-        return NULL;
-    if (ret_ptr && ret_len == sizeof(struct lock_texture_return))
-        return (struct lock_texture_return *)ret_ptr;
-    else
-        return NULL;
-}
-
-static void unlock_texture(void *receiver) {
-    void *ret_ptr;
-    ULONG ret_len;
-    struct receiver_params params = {
-        .dispatch = {.callback = startup_params.unlock_texture},
-        .receiver = receiver,
-    };
-    if (KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,
-                               &ret_len))
-        return;
+static enum spa_video_format vk_to_spa(VkFormat format){
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+            return SPA_VIDEO_FORMAT_RGBA;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            return SPA_VIDEO_FORMAT_BGRA;
+        case VK_FORMAT_R8G8B8_UNORM:
+            return SPA_VIDEO_FORMAT_RGB;
+        case VK_FORMAT_B8G8R8_UNORM:
+            return SPA_VIDEO_FORMAT_BGR;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+            return SPA_VIDEO_FORMAT_RGB16;
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return SPA_VIDEO_FORMAT_ARGB_210LE;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return SPA_VIDEO_FORMAT_ABGR_210LE;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return SPA_VIDEO_FORMAT_RGBA_F16;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return SPA_VIDEO_FORMAT_RGBA_F32;
+        case VK_FORMAT_R8_UNORM:
+            return SPA_VIDEO_FORMAT_GRAY8;
+        case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+            return SPA_VIDEO_FORMAT_NV12;
+        case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+            return SPA_VIDEO_FORMAT_I420;
+        case VK_FORMAT_G8B8G8R8_422_UNORM:
+            return SPA_VIDEO_FORMAT_YUY2;
+        case VK_FORMAT_B8G8R8G8_422_UNORM:
+            return SPA_VIDEO_FORMAT_UYVY;
+        default:
+            return SPA_VIDEO_FORMAT_UNKNOWN;
+    }
 }
 
 static const char *const appName = "Spout2Pw";
@@ -282,18 +309,7 @@ static const char *const layerNames[] = {"VK_LAYER_KHRONOS_validation"};
 static VkInstance instance = VK_NULL_HANDLE;
 static VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 static VkPhysicalDevice physDevice = VK_NULL_HANDLE;
-static VkDevice device = VK_NULL_HANDLE;
-static uint32_t queueFamilyIndex = 0;
-static VkQueue queue = VK_NULL_HANDLE;
-static VkCommandPool commandPool = VK_NULL_HANDLE;
-static uint32_t preferredMemoryTypeBits;
 static char error_msg[1024];
-pthread_mutex_t vk_lock;
-
-struct {
-    PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR;
-    PFN_vkGetImageMemoryRequirements2KHR vkGetImageMemoryRequirements2KHR;
-} vk;
 
 static VkBool32 vulkan_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                VkDebugUtilsMessageTypeFlagsEXT type,
@@ -345,6 +361,257 @@ static VkBool32 vulkan_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     }
 }*/
 
+static NTSTATUS create_vkdevice(struct vkctx *vk){
+    VkResult result;
+    uint32_t queueFamilyCount;
+    vkGetPhysicalDeviceQueueFamilyProperties(physDevice, &queueFamilyCount, NULL);
+
+    VkQueueFamilyProperties queueFamilies[queueFamilyCount];
+    vkGetPhysicalDeviceQueueFamilyProperties(physDevice, &queueFamilyCount, queueFamilies);
+
+    for (uint32_t i = 0; i < queueFamilyCount; i++) {
+        if ((queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            vk->queueFamilyIndex = i;
+            break;
+        }
+    }
+
+    float priority = 1;
+
+    VkDeviceQueueCreateInfo queueCreateInfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = vk->queueFamilyIndex,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+
+    VkDeviceCreateInfo createInfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCreateInfo,
+        .enabledExtensionCount =
+            sizeof(deviceExtensionNames) / sizeof(const char *),
+        .ppEnabledExtensionNames = deviceExtensionNames,
+    };
+
+    uint32_t deviceLayerCount;
+    CHECK_VK_RESULT(vkEnumerateDeviceLayerProperties(
+        physDevice, &deviceLayerCount, NULL)) {
+        return STATUS_FATAL_APP_EXIT;
+    }
+
+    VkLayerProperties *layerProperties =
+        malloc(deviceLayerCount * sizeof(VkLayerProperties));
+        CHECK_VK_RESULT(vkEnumerateDeviceLayerProperties(
+        physDevice, &deviceLayerCount, layerProperties)) {
+        return STATUS_FATAL_APP_EXIT;
+    }
+
+    TRACE("finding device layer\n");
+    size_t foundLayers = 0;
+
+    for (uint32_t i = 0; i < deviceLayerCount; i++) {
+        for (size_t j = 0; j < sizeof(layerNames) / sizeof(const char *); j++) {
+            if (strcmp(layerProperties[i].layerName, layerNames[j]) == 0) {
+                foundLayers++;
+            }
+        }
+    }
+
+    free(layerProperties);
+
+    if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
+        createInfo.enabledLayerCount =
+            sizeof(layerNames) / sizeof(const char *);
+        createInfo.ppEnabledLayerNames = layerNames;
+    }
+
+    uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, NULL);
+    VkExtensionProperties *ext_props = malloc(sizeof(VkExtensionProperties) * count);
+    vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, ext_props);
+
+    for (int i = 0; i < ARRAY_SIZE(deviceExtensionNames); i++) {
+        bool found = false;
+        for (int j = 0; j < count; j++) {
+            if (!strcmp(deviceExtensionNames[i],
+                        ext_props[j].extensionName)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            ERR("Missing Vulkan device extension: %s", deviceExtensionNames[i]);
+            free(ext_props);
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+    free(ext_props);
+
+    CHECK_VK_RESULT(
+        vkCreateDevice(physDevice, &createInfo, NULL, &vk->device)) {
+        ERR("could not create vkdevice\n");
+        return STATUS_FATAL_APP_EXIT;
+    }
+    TRACE("created the device\n");
+    vk->vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(vk->device, "vkGetImageMemoryRequirements2");
+
+    if (!vk->vkGetImageMemoryRequirements2KHR)
+        vk->vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(vk->device, "vkGetImageMemoryRequirements2KHR");
+
+    vk->vkGetMemoryFdPropertiesKHR = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
+    vk->vkGetMemoryFdKHR = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdKHR");
+    vk->vkGetImageDrmFormatModifierPropertiesEXT = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)vkGetDeviceProcAddr(vk->device, "vkGetImageDrmFormatModifierPropertiesEXT");
+    TRACE("got the function adderesses\n");
+    vkGetDeviceQueue(vk->device, vk->queueFamilyIndex, 0, &vk->queue);
+
+    {
+        VkCommandPoolCreateInfo createInfo = {0};
+        createInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        createInfo.queueFamilyIndex = vk->queueFamilyIndex;
+        createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+
+        CHECK_VK_RESULT(
+            vkCreateCommandPool(vk->device, &createInfo, NULL, &vk->commandPool)) {
+            return STATUS_FATAL_APP_EXIT;
+        }
+    }
+    TRACE("made the command pool\n");
+    {
+        VkPhysicalDeviceMemoryProperties memoryProperties;
+
+        vkGetPhysicalDeviceMemoryProperties(physDevice, &memoryProperties);
+
+        vk->preferredMemoryTypeBits = 0;
+        for (int i = 0; i < memoryProperties.memoryTypeCount; i++) {
+            if (memoryProperties.memoryTypes[i].propertyFlags &
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                vk->preferredMemoryTypeBits |= 1L << i;
+        }
+    }
+    TRACE("got the type bit\n");
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destination,int32_t width, int32_t height, BOOL sameformat){
+    VkResult res;
+
+    VkCommandBufferAllocateInfo bufallocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    TRACE("allocating blit command buffer...\n");
+    vkAllocateCommandBuffers(vk->device, &bufallocInfo, &(vk->cmbuf));
+    vk->barriers[0] = (VkImageMemoryBarrier){
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = source,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+    vk->barriers[1] = (VkImageMemoryBarrier){
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = destination,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+    vk->after = (VkImageMemoryBarrier){
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = destination,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+    vk->submitInfo = (VkSubmitInfo){
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &(vk->cmbuf),
+    };
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = 0
+    };
+    VkFenceCreateInfo fenceInfo = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = 0,
+    };
+    vkCreateFence(vk->device, &fenceInfo, NULL, &(vk->fence));
+    vkGetDeviceQueue(vk->device, vk->queueFamilyIndex , 0, &(vk->queue));
+    res = vkBeginCommandBuffer(vk->cmbuf, &beginInfo);
+    if(res != VK_SUCCESS)
+        ERR("pipewire dx vulkan begin command buffer failed: %d\n", res);
+    vkCmdPipelineBarrier(vk->cmbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, vk->barriers);
+    if(sameformat){
+        //has less blit overhead, but only works if the source and destination have the same color format
+        VkImageCopy region = {
+            .srcSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1
+            },
+            .srcOffset = {0, 0, 0},
+            .dstSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1
+            },
+            .dstOffset = {0, 0, 0},
+            .extent = {width, height, 1}
+        };
+        vkCmdCopyImage(vk->cmbuf, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &region);
+    }else{
+        VkImageBlit blit = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, { width, height, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, { width, height, 1}},
+        };
+        vkCmdBlitImage(vk->cmbuf,source , VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &blit, VK_FILTER_NEAREST);
+    }
+    vkCmdPipelineBarrier(vk->cmbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &vk->after);
+    res = vkEndCommandBuffer(vk->cmbuf);
+    if(res != VK_SUCCESS)
+        ERR("pipewire dx vulkan end command buffer failed: %d\n", res);
+
+    //TODO: error handle this
+    return STATUS_SUCCESS;
+}
+
 static void consumer_on_process(void *userdata)
 {
     struct pw_consumer *context = userdata;
@@ -354,14 +621,12 @@ static void consumer_on_process(void *userdata)
     if (b)
         pw_stream_queue_buffer(context->stream, b);
 
-    pthread_mutex_lock(&vk_lock);
-    vkResetFences(device, 1, &context->fence);
-    vkQueueSubmit(context->queue, 1, &(context->submitInfo), context->fence);
-    vkWaitForFences(device, 1, &context->fence, VK_TRUE, UINT64_MAX);
-    pthread_mutex_unlock(&vk_lock);
+    vkResetFences(context->vk.device, 1, &context->vk.fence);
+    vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
+    vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
 }
 
-static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param){
+static void consumer_on_param_changed(void *data, uint32_t id, const struct spa_pod *param){
     TRACE("parameter negotiation begins, %d\n", id);
     struct pw_consumer *context = data;
 
@@ -393,11 +658,10 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     pw_stream_update_params(context->stream, params, 1);
 }
 
-static void on_remove_buffer(void *data, struct pw_buffer *pwbuf){
+static void consumer_on_remove_buffer(void *data, struct pw_buffer *pwbuf){
     struct pw_consumer *context = data;
 
     if (context->is_initialized){
-        pthread_mutex_lock(&vk_lock);
         struct receiver_params params = {
             .dispatch = {.callback = startup_params.destroy_spout_sender},
             .receiver = &(context->shared_data),
@@ -406,13 +670,12 @@ static void on_remove_buffer(void *data, struct pw_buffer *pwbuf){
         ULONG ret_len = 0;
         KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
         TRACE("Destroyed the spout sender\n");
-        vkFreeCommandBuffers(device, commandPool, 1, &(context->cmbuf));
-        vkDestroyFence(device, context->fence, NULL);
-        vkDestroyImage(device, context->pwimage, NULL);
-        vkDestroyImage(device, context->dximage, NULL);
-        vkFreeMemory(device, context->pwmemory, NULL);
-        vkFreeMemory(device, context->dxmemory, NULL);
-        pthread_mutex_unlock(&vk_lock);
+        vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &(context->vk.cmbuf));
+        vkDestroyFence(context->vk.device, context->vk.fence, NULL);
+        vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+        vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
+        vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
         close(context->shared_data.ownfd);
         context->shared_data.pwfd = -1;
         context->shared_data.vkfd = -1;
@@ -424,14 +687,14 @@ static void on_remove_buffer(void *data, struct pw_buffer *pwbuf){
     //free(context);
 }
 
-static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
+static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
     TRACE("buffer initialization of pw consumer\n");
     struct pw_consumer *context = data;
     if(pwbuf->buffer->datas[0].type != SPA_DATA_DmaBuf || (!context->is_changed && (fcntl(context->shared_data.pwfd, F_GETFD) != -1 || errno != EBADF)))
         return;
 
     if(context->is_initialized){
-        on_remove_buffer(data, pwbuf);
+        consumer_on_remove_buffer(data, pwbuf);
     }
 
     context->shared_data.pwfd = (int)pwbuf->buffer->datas[0].fd;
@@ -480,8 +743,7 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
-    pthread_mutex_lock(&vk_lock);
-    VkResult res = vkCreateImage(device, &pw_img_info, NULL, &(context->pwimage));
+    VkResult res = vkCreateImage(context->vk.device, &pw_img_info, NULL, &(context->vk.pwimage));
     if(res != VK_SUCCESS)
         ERR("pipewire vulkan image creation failed: %d\n", res);
 
@@ -495,16 +757,16 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
     };
     VkImageMemoryRequirementsInfo2 pw_img_reqs_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-        .image = context->pwimage,
+        .image = context->vk.pwimage,
     };
-    vkGetImageMemoryRequirements2(device, &pw_img_reqs_info, &pw_mem_reqs2);
+    vkGetImageMemoryRequirements2(context->vk.device, &pw_img_reqs_info, &pw_mem_reqs2);
     TRACE("got vulkan memory requirements\n");
 
     VkMemoryFdPropertiesKHR pw_fd_props = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
     };
 
-    res = vk.vkGetMemoryFdPropertiesKHR(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, context->shared_data.vkfd,&pw_fd_props);
+    res = context->vk.vkGetMemoryFdPropertiesKHR(context->vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, context->shared_data.vkfd,&pw_fd_props);
     if(res != VK_SUCCESS)
         ERR("pipewire vulkan getting fd properties failed: %d\n", res);
     uint32_t memoryTypeIndex = UINT32_MAX;
@@ -527,7 +789,7 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
     }
     VkMemoryDedicatedAllocateInfo pw_dedicated = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-        .image = context->pwimage,
+        .image = context->vk.pwimage,
         .buffer = VK_NULL_HANDLE,
     };
     VkImportMemoryFdInfoKHR pw_import = {
@@ -542,11 +804,11 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
         .allocationSize = pw_mem_reqs2.memoryRequirements.size,
         .memoryTypeIndex = memoryTypeIndex,
     };
-    res = vkAllocateMemory(device, &pw_alloc_info, NULL, &(context->pwmemory));
+    res = vkAllocateMemory(context->vk.device, &pw_alloc_info, NULL, &(context->vk.pwmemory));
     if(res != VK_SUCCESS)
         ERR("pipewire vulkan memory allocation failed: %d\n", res);
     TRACE("allocated vulkan memory\n");
-    res = vkBindImageMemory(device, context->pwimage, context->pwmemory, 0);
+    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
     if(res != VK_SUCCESS)
         ERR("pipewire vulkan memory binding failed: %d\n", res);
     TRACE("binded vulkan image memory\n");
@@ -560,7 +822,7 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
     ULONG ret_len = 0;
     KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
     TRACE("spout sender creation was successful, attempting to import it...\n");
-    
+
     VkExternalMemoryImageCreateInfo dx_ext_img = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
@@ -581,18 +843,18 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
     };
 
     TRACE("dx image creation...\n");
-    res = vkCreateImage(device, &dx_img_info, NULL, &(context->dximage));
+    res = vkCreateImage(context->vk.device, &dx_img_info, NULL, &(context->vk.dximage));
     if(res != VK_SUCCESS)
         ERR("vulkan image creation allocation failed: %d\n", res);
     const VkImageMemoryRequirementsInfo2 dx_img_reqs_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-        .image = context->dximage,
+        .image = context->vk.dximage,
     };
     VkMemoryRequirements2 dx_mem_reqs = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
     };
 
-    vk.vkGetImageMemoryRequirements2KHR(device, &dx_img_reqs_info, &dx_mem_reqs);
+    context->vk.vkGetImageMemoryRequirements2KHR(context->vk.device, &dx_img_reqs_info, &dx_mem_reqs);
 
     VkImportMemoryFdInfoKHR dx_import = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -602,8 +864,8 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
 
     uint32_t dx_memory_type_bits = dx_mem_reqs.memoryRequirements.memoryTypeBits;
 
-    if (preferredMemoryTypeBits & dx_memory_type_bits)
-        dx_memory_type_bits &= preferredMemoryTypeBits;
+    if (context->vk.preferredMemoryTypeBits & dx_memory_type_bits)
+        dx_memory_type_bits &= context->vk.preferredMemoryTypeBits;
 
     VkMemoryAllocateInfo dx_alloc_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -613,128 +875,18 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
     };
 
     TRACE("dx memory allocation...\n");
-    res = vkAllocateMemory(device, &dx_alloc_info, NULL, &(context->dxmemory));
+    res = vkAllocateMemory(context->vk.device, &dx_alloc_info, NULL, &(context->vk.dxmemory));
     if(res != VK_SUCCESS)
         ERR("dx vulkan memory allocation failed: %d\n", res);
     TRACE("dx memory binding...\n");
-    vkBindImageMemory(device, context->dximage, context->dxmemory, 0);
+    vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0);
     if(res != VK_SUCCESS)
         ERR("dx vulkan memory binding failed: %d\n", res);
 
-    VkCommandBufferAllocateInfo bufallocInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = commandPool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    TRACE("allocating blit command buffer...\n");
-    vkAllocateCommandBuffers(device, &bufallocInfo, &(context->cmbuf));
-    context->barriers[0] = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = context->pwimage,
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1
-        }
-    };
-    context->barriers[1] = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = context->dximage,
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1
-        }
-    };
-    context->after = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = context->dximage,
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1
-        }
-    };
-    context->submitInfo = (VkSubmitInfo){
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &(context->cmbuf),
-    };
-    VkCommandBufferBeginInfo beginInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = 0
-    };
-    VkFenceCreateInfo fenceInfo = {
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .flags = 0,
-    };
-    vkCreateFence(device, &fenceInfo, NULL, &(context->fence));
-    vkGetDeviceQueue(device, queueFamilyIndex , 0, &(context->queue));
-    res = vkBeginCommandBuffer(context->cmbuf, &beginInfo);
-    if(res != VK_SUCCESS)
-        ERR("pipewire dx vulkan begin command buffer failed: %d\n", res);
-    vkCmdPipelineBarrier(context->cmbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, context->barriers);
-    if(context->format.format != SPA_VIDEO_FORMAT_BGRA){
-        VkImageBlit blit = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {(int32_t)context->shared_data.width, (int32_t)context->shared_data.height, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, 0, 0}, {(int32_t)context->shared_data.width, (int32_t)context->shared_data.height, 1}},
-        };
-        vkCmdBlitImage(context->cmbuf,context->pwimage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, context->dximage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &blit, VK_FILTER_NEAREST);
-    }else{
-        //has less blit overhead, but only works if the source and destination have the same color format
-        VkImageCopy region = {
-            .srcSubresource = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel = 0,
-                .baseArrayLayer = 0,
-                .layerCount = 1
-            },
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel = 0,
-                .baseArrayLayer = 0,
-                .layerCount = 1
-            },
-            .dstOffset = {0, 0, 0},
-            .extent = {context->shared_data.width, context->shared_data.height, 1}
-        };
-        vkCmdCopyImage(context->cmbuf,context->pwimage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, context->dximage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &region);
-    }
-    vkCmdPipelineBarrier(context->cmbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &context->after);
-    res = vkEndCommandBuffer(context->cmbuf);
-    if(res != VK_SUCCESS)
-        ERR("pipewire dx vulkan end command buffer failed: %d\n", res);
-    res = vkQueueSubmit(context->queue, 1, &(context->submitInfo), context->fence);
-    vkWaitForFences(device, 1, &context->fence, VK_TRUE, UINT64_MAX); 
-    pthread_mutex_unlock(&vk_lock);
+    make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format != SPA_VIDEO_FORMAT_BGRA);
+
+    res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
+    vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
     if(res != VK_SUCCESS)
         ERR("pipewire dx vulkan queue submit failed: %d\n", res);
     context->is_initialized = true;
@@ -743,9 +895,9 @@ static void on_add_buffer(void *data, struct pw_buffer *pwbuf){
 
 static const struct pw_stream_events stream_events = {
     PW_VERSION_STREAM_EVENTS,
-    .param_changed = on_param_changed,
-    .add_buffer = on_add_buffer,
-    .remove_buffer = on_remove_buffer,
+    .param_changed = consumer_on_param_changed,
+    .add_buffer = consumer_on_add_buffer,
+    .remove_buffer = consumer_on_remove_buffer,
     .process = consumer_on_process,
 };
 
@@ -813,6 +965,7 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
     consumer->is_destroying = false;
     consumer->is_changed = false;
     context->consumers = consumer;
+    create_vkdevice(&consumer->vk);
     consumer->stream = pw_stream_new(clisten.core, final_name, pwprops);
     TRACE("new pw stream got made\n");
     spa_zero(consumer->stream_listener);
@@ -879,7 +1032,8 @@ static void registry_event_global_remove(void *data, uint32_t id){
             }
             if (consumer->is_initialized){
                 TRACE("freeing buffer of the consumer memory\n");
-                on_remove_buffer(consumer, NULL);
+                consumer_on_remove_buffer(consumer, NULL);
+                vkDestroyDevice(consumer->vk.device, NULL);
             }
             if(prev)
                 prev->next = curr->next;
@@ -898,7 +1052,6 @@ static void registry_event_global_remove(void *data, uint32_t id){
 
 static NTSTATUS initpw(void *args){
     TRACE("initializing the listener\n");
-    pw_init(NULL, NULL);
     static const struct pw_registry_events registry_events = {
         PW_VERSION_REGISTRY_EVENTS,
         .global        = registry_event_global,
@@ -915,6 +1068,486 @@ static NTSTATUS initpw(void *args){
     TRACE("pipewire listener thread finished\n");
     return STATUS_SUCCESS;
 }
+
+struct format_alpha {
+    VkFormat format;
+    bool alpha;
+};
+
+static struct format_alpha dx_to_vkformat(uint32_t format) {
+    TRACE("Format: %d\n", format);
+    switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            return (struct format_alpha){VK_FORMAT_R32G32B32A32_SFLOAT, true};
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return (struct format_alpha){VK_FORMAT_R16G16B16A16_SFLOAT, true};
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+            return (struct format_alpha){VK_FORMAT_R16G16B16A16_UNORM, true};
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+            return (struct format_alpha){VK_FORMAT_R16G16B16A16_SNORM, true};
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return (struct format_alpha){VK_FORMAT_A2R10G10B10_UNORM_PACK32, true};
+
+            // Note: Force SRGB, non-SRGB makes no sense.
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
+
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
+
+            // Legacy, see:
+            // https://github.com/leadedge/Spout2/blob/2.007.017/SPOUTSDK/SpoutGL/SpoutDirectX.cpp#L580
+        case 0:
+            // VSeeFace uses RGBA order here? Might need to peek at DX texture
+            // format...
+            return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
+        case D3DFMT_A8R8G8B8:
+            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
+        case D3DFMT_X8R8G8B8:
+            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
+
+        default:
+            ERR("Unsupported DX format %d\n", format);
+            return (struct format_alpha){VK_FORMAT_UNDEFINED, false};
+    }
+}
+
+static int import_texture(struct producer_ctx *context) {
+    create_vkdevice(&context->vk);
+    VkResult result;
+    int fd = -1;
+
+    if (context->info->opaque_fd < 0)
+        return -EINVAL;
+
+    fd = dup(context->info->opaque_fd);
+    if (fd < 0)
+        return -EINVAL;
+
+    TRACE("Importing OPAQUE FD %d -> %d (%dx%d)\n", context->info->opaque_fd, fd,
+          context->info->width, context->info->height);
+
+    struct format_alpha fmt_alpha = dx_to_vkformat(context->info->format);
+
+    if (fmt_alpha.format == VK_FORMAT_UNDEFINED)
+        goto err_close;
+
+    VkExternalMemoryImageCreateInfo create_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+
+    VkImageCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &create_info,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = fmt_alpha.format,
+        .extent = (VkExtent3D){context->info->width, context->info->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = 1,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    /**
+     * Extends the usage of the image based on DirectX bind flags.
+     * This maters on NVIDIA proprietary drivers on pre-Turing GPUs as this
+     * seems to have interactions with caches. This follows
+     * https://github.com/doitsujin/dxvk/blob/0bf876eb96767b3548aff3b27985f08d819bcd99/src/d3d11/d3d11_texture.cpp#L96
+     */
+    if (context->info->bind_flags & D3D11_BIND_SHADER_RESOURCE)
+        info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (context->info->bind_flags & D3D11_BIND_RENDER_TARGET)
+        info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (context->info->bind_flags & D3D11_BIND_UNORDERED_ACCESS)
+        info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+
+    CHECK_VK_RESULT(vkCreateImage(context->vk.device, &info, NULL, &context->vk.dximage)) {
+        goto err_close;
+    }
+
+    VkImageMemoryRequirementsInfo2 mem_reqs_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = context->vk.dximage,
+    };
+    VkMemoryRequirements2 mem_reqs = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+    };
+
+    context->vk.vkGetImageMemoryRequirements2KHR(context->vk.device, &mem_reqs_info, &mem_reqs);
+
+    uint32_t memory_type_bits = mem_reqs.memoryRequirements.memoryTypeBits;
+
+    if (context->vk.preferredMemoryTypeBits & memory_type_bits)
+        memory_type_bits &= context->vk.preferredMemoryTypeBits;
+
+    TRACE("Memory type bits: required=0x%x, preferred=0x%x, choices=0x%x\n",
+          mem_reqs.memoryRequirements.memoryTypeBits, context->vk.preferredMemoryTypeBits,
+          memory_type_bits);
+
+    if (!memory_type_bits) {
+        ERR("No valid memory type\n");
+        goto err_close;
+    }
+
+    VkImportMemoryFdInfoKHR memory_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .fd = fd,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+
+    VkMemoryAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &memory_fd_info,
+        .allocationSize = mem_reqs.memoryRequirements.size,
+        .memoryTypeIndex = ffs(memory_type_bits) - 1,
+    };
+
+    if (context->info->resource_size) {
+        if (allocate_info.allocationSize != context->info->resource_size) {
+            ERR("resource size mismatch!");
+        }
+        allocate_info.allocationSize = context->info->resource_size;
+    }
+
+    CHECK_VK_RESULT(
+        vkAllocateMemory(context->vk.device, &allocate_info, NULL, &context->vk.dxmemory)) {
+        goto err_close;
+    }
+
+    CHECK_VK_RESULT(vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0)) {
+        return -EINVAL;
+    }
+
+    TRACE("Texture import OK\n");
+
+    VkDrmFormatModifierPropertiesListEXT mod_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 fmt_props = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &mod_list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    mod_list.pDrmFormatModifierProperties = malloc(mod_list.drmFormatModifierCount * sizeof(VkDrmFormatModifierPropertiesEXT));
+
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    VkExternalMemoryImageCreateInfo external_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+
+    uint64_t *modifiers = malloc(mod_list.drmFormatModifierCount * sizeof(uint64_t));
+    for (uint32_t i = 0; i < mod_list.drmFormatModifierCount; i++)
+        modifiers[i] = mod_list.pDrmFormatModifierProperties[i].drmFormatModifier;
+
+    VkImageDrmFormatModifierListCreateInfoEXT mod_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+        .drmFormatModifierCount = mod_list.drmFormatModifierCount,
+        .pDrmFormatModifiers = modifiers,
+        .pNext = &external_info,
+    };
+
+    VkImageCreateInfo image_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &mod_info,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = fmt_alpha.format,
+        .extent = { context->info->width, context->info->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage);
+
+    free(mod_list.pDrmFormatModifierProperties);
+    free(modifiers);
+
+    mem_reqs_info.image = context->vk.pwimage;
+
+    vkGetImageMemoryRequirements2(context->vk.device, &mem_reqs_info, &mem_reqs);
+
+    VkMemoryRequirements *mem_reqs2 = &mem_reqs.memoryRequirements;
+
+    uint32_t memory_type_index = UINT32_MAX;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    vkGetPhysicalDeviceMemoryProperties(physDevice, &mem_props);
+
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+        if ((mem_reqs2->memoryTypeBits & (1u << i)) &&
+            (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            memory_type_index = i;
+        break;
+            }
+    }
+    if (memory_type_index == UINT32_MAX) {
+        // fallback: any type that satisfies the bits
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+            if (mem_reqs2->memoryTypeBits & (1u << i)) {
+                memory_type_index = i;
+                break;
+            }
+        }
+    }
+    VkExportMemoryAllocateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+
+    VkMemoryAllocateInfo alloc_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &export_info,
+        .allocationSize = mem_reqs2->size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkResult res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory);
+    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
+
+    VkMemoryGetFdInfoKHR fd_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = context->vk.pwmemory,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd);
+
+    VkImageDrmFormatModifierPropertiesEXT mod_props = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+    };
+    context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props);
+
+    VkImageSubresource sub = {
+        .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+        .mipLevel = 0,
+        .arrayLayer = 0,
+    };
+    VkSubresourceLayout layout;
+    vkGetImageSubresourceLayout(context->vk.device, context->vk.pwimage, &sub, &layout);
+    context->info->modifier = mod_props.drmFormatModifier;
+    context->info->stride = layout.rowPitch;
+
+    context->info->offset = layout.offset;
+
+    make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
+
+    res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
+    vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
+
+    return 0;
+
+    err_close:
+    if (fd != -1)
+        close(fd);
+    if(context->info->dma_buf_fd != -1)
+        close(context->info->dma_buf_fd);
+    return -EINVAL;
+}
+static void producer_reneg(void *data){
+    struct producer_ctx *context = (struct producer_ctx*) data;
+
+    pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, false);
+
+    vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &(context->vk.cmbuf));
+    vkDestroyFence(context->vk.device, context->vk.fence, NULL);
+    vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
+    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+    close(context->info->dma_buf_fd);
+    context->info->dma_buf_fd = -1;
+    context->update = true;
+    context->buffer_configured = false;
+    import_texture(context);
+    TRACE("writing volatile memory back to 0\n");
+    __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[1];
+    struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
+    struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
+
+    params[0] = spa_pod_builder_add_object(&pw_buffer,
+                                           SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                           SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                           SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                           SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                           SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
+                                           SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
+                                           SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
+                                           NULL);
+
+    pw_stream_update_params(context->stream, params, 1);
+}
+static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
+    struct producer_ctx *context = (struct producer_ctx*) data;
+    TRACE("providing pw buffer\n");
+    if(__atomic_load_n(context->info->changed, __ATOMIC_ACQUIRE))
+        producer_reneg(context);
+    if (context->info->dma_buf_fd < 0)
+        return;
+    if(context->buffer == NULL)
+        context->buffer = buffer;
+
+    context->buffer_configured = false;
+
+    //TODO: error handle import texture on re-negotiation
+    /*if(!context->update && import_texture(context)){
+        ERR("(Could not)/(do not need to) import texture\n");
+        return;
+    }*/
+    struct spa_data *spadata = buffer->buffer->datas;
+    spadata[0].type = SPA_DATA_DmaBuf;
+    spadata[0].fd = dup(context->info->dma_buf_fd);
+    spadata[0].flags = SPA_DATA_FLAG_READABLE;
+    spadata[0].mapoffset = 0;
+    spadata[0].maxsize = context->info->height * context->info->stride;
+    spadata[0].chunk->offset = context->info->offset;
+    spadata[0].chunk->stride = context->info->stride;
+    spadata[0].chunk->size = context->info->height * context->info->stride;
+    spadata[0].chunk->flags = SPA_CHUNK_FLAG_NONE;
+
+    context->buffer_configured = true;
+}
+
+static void producer_on_stream_state_changed(void *data, enum pw_stream_state old,enum pw_stream_state state, const char *error)
+{
+    struct producer_ctx *context = (struct producer_ctx*)data;
+    TRACE("detected state changing\n");
+    switch(state){
+        case PW_STREAM_STATE_PAUSED:{
+            pw_stream_set_active(context->stream, true);
+            break;
+        }
+        case PW_STREAM_STATE_STREAMING:{
+            context->is_streaming = true;
+            break;
+        }
+        default:
+            context->is_streaming = false;
+    }
+    TRACE("state %s -> %s (%s)\n",pw_stream_state_as_string(old), pw_stream_state_as_string(state),error ? error : "no error");
+}
+
+static void producer_on_stream_param_changed(void *data, uint32_t id, const struct spa_pod *param){
+    struct producer_ctx *context = (struct producer_ctx *)data;
+    TRACE("detected re-negotiation\n");
+
+    if (!param || id != SPA_PARAM_Format)
+        return;
+
+    struct spa_video_info_raw info;
+    if(spa_format_video_raw_parse(param, &info) < 0 || (context->buffer_configured && context->format.format == info.format && context->format.size.width == info.size.width && context->format.size.height == info.size.height && context->format.framerate.num == info.framerate.num && context->format.framerate.denom == info.framerate.denom && context->format.modifier == info.modifier))
+        return;
+
+    context->format = info;
+
+    const struct spa_pod_prop *mod_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[1];
+    if(mod_prop && (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)){
+        struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
+        struct spa_fraction fps   = SPA_FRACTION(context->info->fps, 1);
+
+        params[0] = spa_pod_builder_add_object(&pw_buffer,
+                                                SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                                SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                                SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                                SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                                SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
+                                                SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
+                                                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
+                                                NULL);
+
+        pw_stream_update_params(context->stream, params, 1);
+        return;
+    }
+    params[0] = spa_pod_builder_add_object(&pw_buffer,
+                                            SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+                                            SPA_PARAM_BUFFERS_buffers,   SPA_POD_Int(1),
+                                            SPA_PARAM_BUFFERS_blocks,    SPA_POD_Int(1),
+                                            SPA_PARAM_BUFFERS_size,      SPA_POD_Int(context->info->height * context->info->stride),
+                                            SPA_PARAM_BUFFERS_stride,    SPA_POD_Int(context->info->stride),
+                                            SPA_PARAM_BUFFERS_dataType,  SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf),
+                                            NULL);
+    pw_stream_update_params(context->stream, params, 1);
+}
+
+static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer)
+{
+    struct producer_ctx *context = (struct producer_ctx*)data;
+    TRACE("deleting pw buffer\n");
+
+    if (buffer->buffer->datas[0].fd >= 0){
+        close(buffer->buffer->datas[0].fd);
+        buffer->buffer->datas[0].fd = -1;
+    }
+    if (context->buffer == buffer) {
+        context->buffer = NULL;
+        context->buffer_configured = false;
+    }
+}
+
+static void producer_on_process(void *data)
+{
+    struct producer_ctx *context = (struct producer_ctx*)data;
+    //TRACE("on process is happening\n");
+    //TODO: checking changed flag situation
+    /*struct receiver_params receiver_check= {
+        .dispatch = {.callback = startup_params.check_spout_status},
+        .receiver = context->receiver,
+    };
+
+    void *ret_ptr;
+    ULONG ret_len;
+    KeUserDispatchCallback(&receiver_check.dispatch, sizeof(receiver_check), &ret_ptr,&ret_len);
+
+    if (!ret_ptr && ret_len != sizeof(struct lock_texture_return))
+        //TODO: error handle it
+        return;
+    struct receiver_check_ret *ret = ret_ptr;
+    switch(ret->changed){
+        case -1:{
+            //TODO: error handle it
+        }
+        case 0:{
+            break;
+        }
+        case 1:{
+            //TODO: refresh pipewire producer buffer.
+        }
+    }*/
+
+    VkResult result = vkResetFences(context->vk.device, 1, &context->vk.fence);
+    TRACE("fence got reset with result %d\n",result);
+    result = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
+    TRACE("queue submitted with result %d\n",result);
+    result = vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
+    TRACE("fence returned with result %d\n", result);
+
+    if(__atomic_load_n(context->info->changed, __ATOMIC_ACQUIRE))
+        pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, true);
+    struct pw_buffer *pw_buffer = pw_stream_dequeue_buffer(context->stream);
+    if (!pw_buffer)
+        return;
+
+    int res = pw_stream_queue_buffer(context->stream, pw_buffer);
+}
+
 static NTSTATUS startup(void *args) {
     struct startup_params *params = args;
 
@@ -922,88 +1555,79 @@ static NTSTATUS startup(void *args) {
 
     VkResult result;
 
-    pthread_mutex_init(&vk_lock, NULL);
+    pw_init(NULL, NULL);
+    VkApplicationInfo appInfo = {0};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = appName;
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+    appInfo.pEngineName = appName;
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+    appInfo.apiVersion = API_VERSION;
 
-    {
-        VkApplicationInfo appInfo = {0};
-        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-        appInfo.pApplicationName = appName;
-        appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-        appInfo.pEngineName = appName;
-        appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-        appInfo.apiVersion = API_VERSION;
+    VkInstanceCreateInfo createInfo = {0};
+    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    createInfo.pApplicationInfo = &appInfo;
+    createInfo.enabledExtensionCount = ARRAY_SIZE(instanceExtensionNames);
+    createInfo.ppEnabledExtensionNames = instanceExtensionNames;
 
-        VkInstanceCreateInfo createInfo = {0};
-        createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-        createInfo.pApplicationInfo = &appInfo;
-        createInfo.enabledExtensionCount = ARRAY_SIZE(instanceExtensionNames);
-        createInfo.ppEnabledExtensionNames = instanceExtensionNames;
+    size_t foundLayers = 0;
+    uint32_t deviceLayerCount;
 
-        size_t foundLayers = 0;
+    CHECK_VK_STARTUP(
+        vkEnumerateInstanceLayerProperties(&deviceLayerCount, NULL)) {
+        return STATUS_FATAL_APP_EXIT;
+    }
 
-        uint32_t deviceLayerCount;
-        CHECK_VK_STARTUP(
-            vkEnumerateInstanceLayerProperties(&deviceLayerCount, NULL)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
+    VkLayerProperties *layerProperties =
+        malloc(deviceLayerCount * sizeof(VkLayerProperties));
+    CHECK_VK_STARTUP(vkEnumerateInstanceLayerProperties(&deviceLayerCount,
+                                                        layerProperties)) {
+        return STATUS_FATAL_APP_EXIT;
+    }
 
-        VkLayerProperties *layerProperties =
-            malloc(deviceLayerCount * sizeof(VkLayerProperties));
-        CHECK_VK_STARTUP(vkEnumerateInstanceLayerProperties(&deviceLayerCount,
-                                                            layerProperties)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
-
-        for (uint32_t i = 0; i < deviceLayerCount; i++) {
-            for (size_t j = 0; j < sizeof(layerNames) / sizeof(const char *);
-                 j++) {
-                if (strcmp(layerProperties[i].layerName, layerNames[j]) == 0) {
-                    foundLayers++;
-                }
+    for (uint32_t i = 0; i < deviceLayerCount; i++) {
+        for (size_t j = 0; j < sizeof(layerNames) / sizeof(const char *); j++) {
+            if (strcmp(layerProperties[i].layerName, layerNames[j]) == 0) {
+                foundLayers++;
             }
         }
+    }
 
-        free(layerProperties);
+    free(layerProperties);
 
-        if (getflag("SPOUT2PW_VALIDATION")) {
-            if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
-                createInfo.enabledLayerCount =
-                    sizeof(layerNames) / sizeof(const char *);
-                createInfo.ppEnabledLayerNames = layerNames;
+    if (getflag("SPOUT2PW_VALIDATION")) {
+        if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
+            createInfo.enabledLayerCount =
+                sizeof(layerNames) / sizeof(const char *);
+            createInfo.ppEnabledLayerNames = layerNames;
+        }
+    }
+    uint32_t count = 0;
+    vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
+    VkExtensionProperties *ext_props =
+            malloc(sizeof(VkExtensionProperties) * count);
+    vkEnumerateInstanceExtensionProperties(NULL, &count, ext_props);
+
+    for (int i = 0; i < ARRAY_SIZE(instanceExtensionNames); i++) {
+        bool found = false;
+        for (int j = 0; j < count; j++) {
+            if (!strcmp(instanceExtensionNames[i], ext_props[j].extensionName)) {
+                found = 1;
+                break;
             }
         }
-
-        {
-            uint32_t count = 0;
-            vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
-            VkExtensionProperties *ext_props =
-                malloc(sizeof(VkExtensionProperties) * count);
-            vkEnumerateInstanceExtensionProperties(NULL, &count, ext_props);
-
-            for (int i = 0; i < ARRAY_SIZE(instanceExtensionNames); i++) {
-                bool found = false;
-                for (int j = 0; j < count; j++) {
-                    if (!strcmp(instanceExtensionNames[i],
-                                ext_props[j].extensionName)) {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    ERROR_MSG("Missing Vulkan instance extension: %s",
-                              instanceExtensionNames[i]);
-                    free(ext_props);
-
-                    return STATUS_NOT_SUPPORTED;
-                }
-            }
-
+        if (!found) {
+            ERROR_MSG("Missing Vulkan instance extension: %s",instanceExtensionNames[i]);
             free(ext_props);
-        }
 
-        CHECK_VK_STARTUP(vkCreateInstance(&createInfo, NULL, &instance)) {
-            return STATUS_FATAL_APP_EXIT;
+            return STATUS_NOT_SUPPORTED;
         }
+    }
+
+    free(ext_props);
+
+    CHECK_VK_STARTUP(vkCreateInstance(&createInfo, NULL, &instance)) {
+        return STATUS_FATAL_APP_EXIT;
     }
 
     {
@@ -1068,814 +1692,141 @@ static NTSTATUS startup(void *args) {
         }
     }
 
-    {
-        uint32_t queueFamilyCount;
-        vkGetPhysicalDeviceQueueFamilyProperties(physDevice, &queueFamilyCount,
-                                                 NULL);
-
-        VkQueueFamilyProperties queueFamilies[queueFamilyCount];
-        vkGetPhysicalDeviceQueueFamilyProperties(physDevice, &queueFamilyCount,
-                                                 queueFamilies);
-
-        for (uint32_t i = 0; i < queueFamilyCount; i++) {
-            if ((queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                queueFamilyIndex = i;
-                break;
-            }
-        }
-
-        float priority = 1;
-
-        VkDeviceQueueCreateInfo queueCreateInfo = {
-            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = queueFamilyIndex,
-            .queueCount = 1,
-            .pQueuePriorities = &priority,
-        };
-
-        VkDeviceCreateInfo createInfo = {
-            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            .queueCreateInfoCount = 1,
-            .pQueueCreateInfos = &queueCreateInfo,
-            .enabledExtensionCount =
-                sizeof(deviceExtensionNames) / sizeof(const char *),
-            .ppEnabledExtensionNames = deviceExtensionNames,
-        };
-
-        uint32_t deviceLayerCount;
-        CHECK_VK_STARTUP(vkEnumerateDeviceLayerProperties(
-            physDevice, &deviceLayerCount, NULL)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
-
-        VkLayerProperties *layerProperties =
-            malloc(deviceLayerCount * sizeof(VkLayerProperties));
-        CHECK_VK_STARTUP(vkEnumerateDeviceLayerProperties(
-            physDevice, &deviceLayerCount, layerProperties)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
-
-        size_t foundLayers = 0;
-
-        for (uint32_t i = 0; i < deviceLayerCount; i++) {
-            for (size_t j = 0; j < sizeof(layerNames) / sizeof(const char *);
-                 j++) {
-                if (strcmp(layerProperties[i].layerName, layerNames[j]) == 0) {
-                    foundLayers++;
-                }
-            }
-        }
-
-        free(layerProperties);
-
-        if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
-            createInfo.enabledLayerCount =
-                sizeof(layerNames) / sizeof(const char *);
-            createInfo.ppEnabledLayerNames = layerNames;
-        }
-
-        {
-            uint32_t count = 0;
-            vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count,
-                                                 NULL);
-            VkExtensionProperties *ext_props =
-                malloc(sizeof(VkExtensionProperties) * count);
-            vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count,
-                                                 ext_props);
-
-            for (int i = 0; i < ARRAY_SIZE(deviceExtensionNames); i++) {
-                bool found = false;
-                for (int j = 0; j < count; j++) {
-                    if (!strcmp(deviceExtensionNames[i],
-                                ext_props[j].extensionName)) {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    ERROR_MSG("Missing Vulkan device extension: %s",
-                              deviceExtensionNames[i]);
-                    free(ext_props);
-                    return STATUS_NOT_SUPPORTED;
-                }
-            }
-
-            free(ext_props);
-        }
-
-        CHECK_VK_STARTUP(
-            vkCreateDevice(physDevice, &createInfo, NULL, &device)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
-
-        vk.vkGetImageMemoryRequirements2KHR =
-            (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(
-                device, "vkGetImageMemoryRequirements2");
-
-        if (!vk.vkGetImageMemoryRequirements2KHR)
-            vk.vkGetImageMemoryRequirements2KHR =
-                (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(
-                    device, "vkGetImageMemoryRequirements2KHR");
-
-        vk.vkGetMemoryFdPropertiesKHR =
-            (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
-                device, "vkGetMemoryFdPropertiesKHR");
-        vkGetDeviceQueue(device, queueFamilyIndex, 0, &queue);
-    }
-
-    {
-        VkCommandPoolCreateInfo createInfo = {0};
-        createInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        createInfo.queueFamilyIndex = queueFamilyIndex;
-        createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-
-        CHECK_VK_STARTUP(
-            vkCreateCommandPool(device, &createInfo, NULL, &commandPool)) {
-            return STATUS_FATAL_APP_EXIT;
-        }
-    }
-
-    {
-        VkPhysicalDeviceMemoryProperties memoryProperties;
-
-        vkGetPhysicalDeviceMemoryProperties(physDevice, &memoryProperties);
-
-        preferredMemoryTypeBits = 0;
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++) {
-            if (memoryProperties.memoryTypes[i].propertyFlags &
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                preferredMemoryTypeBits |= 1L << i;
-        }
-    }
-    //TRACE("initializing pw thread\n");
-
-    int ret = funnel_new(&funnel);
-    if (ret) {
-        ERROR_MSG("libfunnel initialization failed: %d", ret);
-        return errno_to_status(-ret);
-    }
-
-    const char *appname = getenv("SPOUT2PW_APPNAME");
-    if (appname && appname[0]) {
-        funnel_set_app_name(funnel, appname);
-
-        char *appid;
-        assert(asprintf(&appid, "spout2pw.%s", appname));
-        funnel_set_app_id(funnel, appid);
-        free(appid);
-    } else {
-        ret = funnel_set_app_name(funnel, "Spout2PW");
-        assert(ret == 0);
-
-        ret = funnel_set_app_id(funnel, "spout2pw");
-        assert(ret == 0);
-    }
-
-    ret = funnel_connect(funnel);
-    if (ret) {
-        if (ret == -ECONNREFUSED) {
-            ERROR_MSG("Failed to connect to PipeWire");
-            return STATUS_PORT_CONNECTION_REFUSED;
-        }
-        ERROR_MSG("PipeWire initialization failed: %d", ret);
-        return errno_to_status(-ret);
-    }
-
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS create_source(void *args) {
-    VkResult result;
+static void producer_quit(void *data, uint64_t count){
+    //this function just signals
+    struct producer_ctx *context = data;
+    pw_main_loop_quit(context->loop);
+}
+
+static NTSTATUS create_source(void *args){
     int ret = -EINVAL;
 
-    struct create_source_params *params = args;
-    struct source *source;
-    struct funnel_stream *stream;
+    struct create_source_params *src_params = args;
+    struct producer_ctx *context;
 
-    source = calloc(1, sizeof(*source));
+    context = calloc(1, sizeof(*context));
+    context->update = true; /// Initial update
+    context->info = src_params->info;
+    context->receiver = src_params->receiver;
+    context->info->dma_buf_fd = -1;
+    context->stream = NULL;
+    context->loop = NULL;
+    context->context = NULL;
+    context->core = NULL;
+    context->is_active = false;
+    context->buffer_configured = false;
+    context->is_streaming = false;
+    context->quit = false;
+    context->dead = false;
+    context->vk.dximage = NULL;
+    context->vk.dxmemory = NULL;
 
-    VkCommandBufferAllocateInfo allocInfo = {0};
-    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool = commandPool;
-    allocInfo.commandBufferCount = 1;
-    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    src_params->ret_source = context;
 
-    pthread_mutex_lock(&vk_lock);
-    CHECK_VK_RESULT(
-        vkAllocateCommandBuffers(device, &allocInfo, &source->commandBuffer)) {
-        pthread_mutex_unlock(&vk_lock);
-        ERROR_MSG("Failed to allocate Vulkan command buffer");
-        ret = -EIO;
+    if(import_texture(context)){
+        ERR("texture import failed\n");
         goto free_source;
     }
-    pthread_mutex_unlock(&vk_lock);
 
-    ret = funnel_stream_create(funnel, params->sender_name, &stream);
-    if (ret) {
-        ERROR_MSG("Failed to create PipeWire stream");
-        goto free_cmdbufs;
+    context->loop = pw_main_loop_new(NULL);
+    TRACE("created new pw loop\n");
+    context->context = pw_context_new(pw_main_loop_get_loop(context->loop), NULL, 0);
+    TRACE("created new pw context\n");
+    context->core = pw_context_connect(context->context, NULL, 0);
+    TRACE("created new pw core\n");
+    char *desc;
+    assert(asprintf(&desc, "Spout2PW: %s", src_params->sender_name));
+    struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
+                                                    PW_KEY_MEDIA_CLASS, "Stream/Output/Video",
+                                                    PW_KEY_MEDIA_ROLE, "Production",
+                                                    PW_KEY_PRIORITY_DRIVER, "1",
+                                                    PW_KEY_NODE_NAME, src_params->sender_name,
+                                                    PW_KEY_NODE_DESCRIPTION, desc,
+                                                    PW_KEY_NODE_NICK, src_params->sender_name,
+                                                    PW_KEY_MEDIA_NAME, src_params->sender_name,
+                                                    NULL);
+
+    static const struct pw_stream_events events = {
+        .version = PW_VERSION_STREAM_EVENTS,
+        .state_changed = producer_on_stream_state_changed,
+        .param_changed = producer_on_stream_param_changed,
+        .add_buffer = producer_on_add_buffer,
+        .remove_buffer = producer_on_remove_buffer,
+        .process = producer_on_process,
+    };
+    context->stream = pw_stream_new_simple(pw_main_loop_get_loop(context->loop),src_params->sender_name ,props,&events, context);
+    TRACE("created new pw stream\n");
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer,sizeof(buffer));
+    const struct spa_pod *params[1];
+
+    struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
+    struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
+
+    params[0] = spa_pod_builder_add_object(&pw_buffer,
+                                                SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                                SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                                SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                                SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
+                                                SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
+                                                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
+                                                NULL);
+    int status = pw_stream_connect(context->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_ALLOC_BUFFERS), params, 1);
+    TRACE("created new pw stream connect state\n");
+    context->reneg_event = pw_loop_add_idle(pw_main_loop_get_loop(context->loop), false, producer_reneg, context);
+    context->quit_event = pw_loop_add_event(pw_main_loop_get_loop(context->loop), producer_quit, context);
+    TRACE("starting the new pw loop\n");
+    pw_main_loop_run(context->loop);
+
+    TRACE("tearing the producer down");
+    pw_stream_disconnect(context->stream);
+    pw_stream_destroy(context->stream);
+    context->stream = NULL;
+
+    pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->reneg_event);
+    pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->quit_event);
+
+    TRACE("freeing gpu resource\n");
+    vkDeviceWaitIdle(context->vk.device);
+    vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &context->vk.cmbuf);
+    vkDestroyFence(context->vk.device, context->vk.fence, NULL);
+    vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
+    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+    vkDestroyDevice(context->vk.device, NULL);
+
+    if (context->info->dma_buf_fd >= 0) {
+        close(context->info->dma_buf_fd);
+        context->info->dma_buf_fd = -1;
     }
 
-    ret = funnel_stream_init_vulkan(stream, instance, physDevice, device);
-    if (ret) {
-        ERROR_MSG("Failed to set up Vulkan for stream");
-        goto free_stream;
-    }
+    TRACE("destroying pipewire resoucer\n");
+    pw_core_disconnect(context->core);
+    pw_context_destroy(context->context);
+    pw_main_loop_destroy(context->loop);
+    context->info = NULL;
 
-    const char *instance_name = getenv("SPOUT2PW_INSTANCE");
-    if (instance_name && instance_name[0]) {
-        funnel_stream_set_instance(stream, instance_name, true);
-    }
-
-    ret = funnel_stream_set_mode(stream, FUNNEL_SYNCHRONOUS);
-    if (ret)
-        goto free_stream;
-
-    ret =
-        funnel_stream_set_rate(stream, FUNNEL_RATE_VARIABLE,
-                               FUNNEL_FRACTION(1, 1), FUNNEL_FRACTION(1000, 1));
-    if (ret)
-        goto free_stream;
-
-    ret = funnel_stream_vk_set_usage(stream, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    if (ret)
-        goto free_stream;
-
-    bool have_format = false;
-    ret = funnel_stream_vk_add_format(stream, VK_FORMAT_R8G8B8A8_SRGB, true,
-                                      VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    have_format |= ret == 0;
-    ret = funnel_stream_vk_add_format(stream, VK_FORMAT_B8G8R8A8_SRGB, true,
-                                      VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    have_format |= ret == 0;
-    ret = funnel_stream_vk_add_format(stream, VK_FORMAT_R8G8B8A8_SRGB, false,
-                                      VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    have_format |= ret == 0;
-    ret = funnel_stream_vk_add_format(stream, VK_FORMAT_B8G8R8A8_SRGB, false,
-                                      VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    have_format |= ret == 0;
-
-    if (!have_format) {
-        ERR("No Vulkan formats compatible\n");
-        ret = -EINVAL;
-        goto free_stream;
-    }
-
-    pthread_mutex_init(&source->lock, NULL);
-    pthread_cond_init(&source->cond, NULL);
-    source->stream = stream;
-    source->update = true; /// Initial update
-    source->info = params->info;
-    source->receiver = params->receiver;
-    source->cur_fd = -1;
-    params->ret_source = source;
+    free(context);
+    free(desc);
     return STATUS_SUCCESS;
 
-free_stream:
-    funnel_stream_destroy(stream);
-free_cmdbufs:
-    pthread_mutex_lock(&vk_lock);
-    vkFreeCommandBuffers(device, commandPool, 1, &source->commandBuffer);
-    pthread_mutex_unlock(&vk_lock);
-free_source:
-    free(source);
+    free_stream:
+    //TODO: error handle data creation failing after stream creation
+    free_source:
+    free(context);
     return errno_to_status(-ret);
 }
 
-static void free_texture(struct source *source) {
-    VkResult result;
-
-    TRACE("Freeing texture\n");
-
-    pthread_mutex_lock(&vk_lock);
-    CHECK_VK_RESULT(vkQueueWaitIdle(queue)) {}
-    pthread_mutex_unlock(&vk_lock);
-
-    if (source->image != VK_NULL_HANDLE)
-        vkDestroyImage(device, source->image, NULL);
-    source->image = VK_NULL_HANDLE;
-    if (source->mem != VK_NULL_HANDLE)
-        vkFreeMemory(device, source->mem, NULL);
-    source->mem = VK_NULL_HANDLE;
-
-    if (source->cur_fd != -1) {
-        close(source->cur_fd);
-        source->cur_fd = -1;
-    }
-
-    TRACE("Texture freed\n");
-}
-
-struct format_alpha {
-    VkFormat format;
-    bool alpha;
-};
-
-static struct format_alpha dx_to_vkformat(uint32_t format) {
-    TRACE("Format: %d\n", format);
-    switch (format) {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        return (struct format_alpha){VK_FORMAT_R32G32B32A32_SFLOAT, true};
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        return (struct format_alpha){VK_FORMAT_R16G16B16A16_SFLOAT, true};
-    case DXGI_FORMAT_R16G16B16A16_UNORM:
-        return (struct format_alpha){VK_FORMAT_R16G16B16A16_UNORM, true};
-    case DXGI_FORMAT_R16G16B16A16_SNORM:
-        return (struct format_alpha){VK_FORMAT_R16G16B16A16_SNORM, true};
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        return (struct format_alpha){VK_FORMAT_A2R10G10B10_UNORM_PACK32, true};
-
-    // Note: Force SRGB, non-SRGB makes no sense.
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_SNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
-
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-        return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
-    case DXGI_FORMAT_B8G8R8X8_UNORM:
-        return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
-
-    // Legacy, see:
-    // https://github.com/leadedge/Spout2/blob/2.007.017/SPOUTSDK/SpoutGL/SpoutDirectX.cpp#L580
-    case 0:
-        // VSeeFace uses RGBA order here? Might need to peek at DX texture
-        // format...
-        return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
-    case D3DFMT_A8R8G8B8:
-        return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
-    case D3DFMT_X8R8G8B8:
-        return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
-
-    default:
-        ERR("Unsupported DX format %d\n", format);
-        return (struct format_alpha){VK_FORMAT_UNDEFINED, false};
-    }
-}
-
-static int import_texture(struct source *source) {
-    VkResult result;
-    int fd = -1;
-
-    if (source->info.opaque_fd < 0)
-        return -EINVAL;
-
-    if (source->cur_fd != -1) {
-        close(source->cur_fd);
-        source->cur_fd = -1;
-    }
-
-    fd = fcntl(source->info.opaque_fd, F_DUPFD_CLOEXEC, 3);
-    if (fd < 0)
-        return -EINVAL;
-
-    source->cur_fd = source->info.opaque_fd;
-    source->info.opaque_fd = -1;
-
-    TRACE("Importing OPAQUE FD %d -> %d (%dx%d)\n", source->cur_fd, fd,
-          source->info.width, source->info.height);
-
-    struct format_alpha fmt_alpha = dx_to_vkformat(source->info.format);
-
-    if (fmt_alpha.format == VK_FORMAT_UNDEFINED)
-        goto err_close;
-
-    VkExternalMemoryImageCreateInfo create_info = {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-
-    VkImageCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = &create_info,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = fmt_alpha.format,
-        .extent = (VkExtent3D){source->info.width, source->info.height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = 1,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage =
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    };
-
-    /**
-     * Extends the usage of the image based on DirectX bind flags.
-     * This maters on NVIDIA proprietary drivers on pre-Turing GPUs as this
-     * seems to have interactions with caches. This follows
-     * https://github.com/doitsujin/dxvk/blob/0bf876eb96767b3548aff3b27985f08d819bcd99/src/d3d11/d3d11_texture.cpp#L96
-     */
-    if (source->info.bind_flags & D3D11_BIND_SHADER_RESOURCE)
-        info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (source->info.bind_flags & D3D11_BIND_RENDER_TARGET)
-        info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (source->info.bind_flags & D3D11_BIND_UNORDERED_ACCESS)
-        info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-
-    CHECK_VK_RESULT(vkCreateImage(device, &info, NULL, &source->image)) {
-        goto err_close;
-    }
-
-    const VkImageMemoryRequirementsInfo2 mem_reqs_info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-        .image = source->image,
-    };
-    VkMemoryRequirements2 mem_reqs = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-    };
-
-    vk.vkGetImageMemoryRequirements2KHR(device, &mem_reqs_info, &mem_reqs);
-
-    uint32_t memory_type_bits = mem_reqs.memoryRequirements.memoryTypeBits;
-
-    if (preferredMemoryTypeBits & memory_type_bits)
-        memory_type_bits &= preferredMemoryTypeBits;
-
-    TRACE("Memory type bits: required=0x%x, preferred=0x%x, choices=0x%x\n",
-          mem_reqs.memoryRequirements.memoryTypeBits, preferredMemoryTypeBits,
-          memory_type_bits);
-
-    if (!memory_type_bits) {
-        ERR("No valid memory type\n");
-        goto err_close;
-    }
-
-    VkImportMemoryFdInfoKHR memory_fd_info = {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .fd = fd,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-
-    VkMemoryAllocateInfo allocate_info = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &memory_fd_info,
-        .allocationSize = mem_reqs.memoryRequirements.size,
-        .memoryTypeIndex = ffs(memory_type_bits) - 1,
-    };
-
-    if (source->info.resource_size) {
-        if (allocate_info.allocationSize != source->info.resource_size) {
-            ERR("resource size mismatch!");
-        }
-        allocate_info.allocationSize = source->info.resource_size;
-    }
-
-    CHECK_VK_RESULT(
-        vkAllocateMemory(device, &allocate_info, NULL, &source->mem)) {
-        goto err_close;
-    }
-    fd = -1;
-
-    CHECK_VK_RESULT(vkBindImageMemory(device, source->image, source->mem, 0)) {
-        return -EINVAL;
-    }
-
-    TRACE("Texture import OK\n");
-
-    return 0;
-
-err_close:
-    if (source->cur_fd != -1)
-        close(source->cur_fd);
-    source->cur_fd = -1;
-    if (fd != -1)
-        close(fd);
-    return -EINVAL;
-}
-
-static NTSTATUS run_source(void *args) {
-    VkResult result = VK_SUCCESS;
-
-    struct source *source = args;
-    bool active = false;
-    int ret;
-
-    TRACE("run_source()\n");
-
-    pthread_mutex_lock(&source->lock);
-    while (!source->quit) {
-        TRACE("run_source(): Iterate\n");
-        if (source->update) {
-            TRACE("run_source(): Update flags=%d\n", source->info.flags);
-            source->update = false;
-            if (source->info.flags &
-                (RECEIVER_DISCONNECTED | RECEIVER_TEXTURE_INVALID)) {
-                TRACE("run_source(): Inactive\n");
-                active = false;
-            } else if (source->info.flags & RECEIVER_TEXTURE_UPDATED) {
-                free_texture(source);
-                if (import_texture(source) == 0) {
-                    ret = funnel_stream_set_size(source->stream,
-                                                 source->info.width,
-                                                 source->info.height);
-                    if (ret) {
-                        ERR("Failed to set size\n");
-                        continue;
-                    }
-                    ret = funnel_stream_configure(source->stream);
-                    if (ret) {
-                        ERR("Failed to configure stream\n");
-                        continue;
-                    }
-                    ret = funnel_stream_start(source->stream);
-                    if (ret) {
-                        ERR("Failed to start stream\n");
-                        continue;
-                    }
-                    source->width = source->info.width;
-                    source->height = source->info.height;
-                    active = true;
-                } else {
-                    ERR("Texture import failed, stopping stream\n");
-                    active = false;
-                }
-            }
-        }
-        if (!active) {
-            TRACE("run_source(): Stop\n");
-            funnel_stream_stop(source->stream);
-            free_texture(source);
-            pthread_cond_wait(&source->cond, &source->lock);
-            continue;
-        }
-        pthread_mutex_unlock(&source->lock);
-
-        TRACE("run_source(): Dequeuing\n");
-
-        struct funnel_buffer *buf = NULL;
-        ret = funnel_stream_dequeue(source->stream, &buf);
-        if (ret < 0) {
-            ERR("Buffer dequeue failed: %d\n", ret);
-            goto cont;
-        }
-        if (ret == 0) {
-            TRACE("No buffer\n");
-            goto cont;
-        }
-
-        uint32_t bwidth, bheight;
-        funnel_buffer_get_size(buf, &bwidth, &bheight);
-        if (bwidth != source->width || bheight != source->height) {
-            TRACE("Dimensions mismatch, skipping buffer\n");
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        VkSemaphore acquire, release;
-        ret = funnel_buffer_get_vk_semaphores(buf, &acquire, &release);
-        if (ret) {
-            ERR("Failed to get semaphores: %d\n", ret);
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        VkFence fence;
-        ret = funnel_buffer_get_vk_fence(buf, &fence);
-        if (ret) {
-            ERR("Failed to get fence: %d\n", ret);
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        VkImage image;
-        ret = funnel_buffer_get_vk_image(buf, &image);
-        if (ret) {
-            ERR("Failed to get image: %d\n", ret);
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-        assert(image);
-
-        VkCommandBufferBeginInfo beginInfo = {0};
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-        CHECK_VK_RESULT(
-            vkBeginCommandBuffer(source->commandBuffer, &beginInfo)) {
-            ERR("Failed to init command buffer\n");
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        /*
-         * See: https://github.com/KhronosGroup/Vulkan-Docs/issues/2652
-         * GENERAL -> GENERAL layout transition is correct for external images
-         * VK_QUEUE_FAMILY_EXTERNAL synchronizes with external producer
-         * (though dxvk does not do the queue thing itself...)
-         */
-        VkImageMemoryBarrier barrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            // Assume write is either via attachment or transfer
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                             VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-            .dstQueueFamilyIndex = queueFamilyIndex,
-            .image = source->image,
-            .subresourceRange =
-                {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-        };
-
-        vkCmdPipelineBarrier(source->commandBuffer,
-                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, NULL, 0,
-                             NULL, 1, &barrier);
-
-        VkImageBlit region = {
-            .srcSubresource =
-                {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-            .srcOffsets = {{0, 0, 0}, {bwidth, bheight, 1}},
-            .dstSubresource =
-                {
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-            .dstOffsets = {{0, 0, 0}, {bwidth, bheight, 1}},
-        };
-
-        vkCmdBlitImage(source->commandBuffer, source->image,
-                       VK_IMAGE_LAYOUT_GENERAL, image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
-                       VK_FILTER_NEAREST);
-
-        CHECK_VK_RESULT(vkEndCommandBuffer(source->commandBuffer)) {
-            ERR("Failed to end command buffer\n");
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        const VkPipelineStageFlags waitStage =
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-        VkSubmitInfo submitInfo = {0};
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.waitSemaphoreCount = 1;
-        submitInfo.pWaitSemaphores = &acquire;
-        submitInfo.pWaitDstStageMask = &waitStage;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &source->commandBuffer;
-        submitInfo.signalSemaphoreCount = 1;
-        submitInfo.pSignalSemaphores = &release;
-
-        struct lock_texture_return *ltex = lock_texture(source->receiver);
-
-        if (!ltex) {
-            ERR("Failed to lock texture\n");
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-
-        TRACE("run_source(): Submitting\n");
-
-        pthread_mutex_lock(&vk_lock);
-        CHECK_VK_RESULT(vkQueueSubmit(queue, 1, &submitInfo, fence)) {
-            pthread_mutex_unlock(&vk_lock);
-            unlock_texture(source->receiver);
-            funnel_stream_return(source->stream, buf);
-            goto cont;
-        }
-        pthread_mutex_unlock(&vk_lock);
-
-        TRACE("run_source(): Enqueueing\n");
-
-        ret = funnel_stream_enqueue(source->stream, buf);
-        if (ret < 0) {
-            ERR("Enqueue failed: %d\n", ret);
-            funnel_stream_return(source->stream, buf);
-        }
-
-        TRACE("run_source(): Wait for idle\n");
-
-        pthread_mutex_lock(&vk_lock);
-        CHECK_VK_RESULT(vkQueueWaitIdle(queue)) {}
-        pthread_mutex_unlock(&vk_lock);
-
-        TRACE("run_source(): Unlock\n");
-
-        unlock_texture(source->receiver);
-
-    cont:
-        pthread_mutex_lock(&source->lock);
-        if (result != VK_SUCCESS) {
-            ERR("Vulkan error (device lost?), stopping source permanently\n");
-            break;
-        }
-    }
-
-    TRACE("run_source(): Exiting, wait for idle\n");
-
-    pthread_mutex_lock(&vk_lock);
-    CHECK_VK_RESULT(vkQueueWaitIdle(queue)) {}
-    pthread_mutex_unlock(&vk_lock);
-
-    TRACE("run_source(): Stopping stream\n");
-
-    funnel_stream_stop(source->stream);
-    funnel_stream_destroy(source->stream);
-
-    TRACE("run_source(): Freeing texture\n");
-
-    free_texture(source);
-
-    if (source->info.opaque_fd != -1) {
-        close(source->info.opaque_fd);
-        source->info.opaque_fd = -1;
-    }
-
-    TRACE("run_source(): Freeing command buffers\n");
-
-    pthread_mutex_lock(&vk_lock);
-    vkFreeCommandBuffers(device, commandPool, 1, &source->commandBuffer);
-    pthread_mutex_unlock(&vk_lock);
-
-    source->dead = true;
-
-    while (!source->quit)
-        pthread_cond_wait(&source->cond, &source->lock);
-
-    pthread_mutex_unlock(&source->lock);
-    pthread_cond_destroy(&source->cond);
-    pthread_mutex_destroy(&source->lock);
-    free(source);
-
-    TRACE("run_source(): exit\n");
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS update_source(void *args) {
-    struct update_source_params *params = args;
-    struct source *source = params->source;
-
-    pthread_mutex_lock(&source->lock);
-
-    if (source->dead) {
-        pthread_mutex_unlock(&source->lock);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-
-    if (source->info.opaque_fd != -1) {
-        close(source->info.opaque_fd);
-        source->info.opaque_fd = -1;
-    }
-    source->info = params->info;
-    source->update = true;
-    pthread_cond_broadcast(&source->cond);
-
-    pthread_mutex_unlock(&source->lock);
-
-    return STATUS_SUCCESS;
-}
-
 static NTSTATUS destroy_source(void *args) {
-    struct source *source = args;
-
-    pthread_mutex_lock(&source->lock);
-    source->quit = true;
-    pthread_cond_broadcast(&source->cond);
-    if (!source->dead)
-        funnel_stream_skip_frame(source->stream);
-    pthread_mutex_unlock(&source->lock);
-
-    // Freed when the thread exits
-
-    return STATUS_SUCCESS;
-}
-
-static void teardown(void) {
-    funnel_shutdown(funnel);
-
-    vkDestroyCommandPool(device, commandPool, NULL);
-    vkDestroyDevice(device, NULL);
-    GET_EXTENSION_FUNCTION(vkDestroyDebugUtilsMessengerEXT)(
-        instance, debugMessenger, NULL);
-    vkDestroyInstance(instance, NULL);
-
-    pthread_mutex_destroy(&vk_lock);
-
-    WINE_TRACE("Teardown finished\n");
-}
-
-static NTSTATUS _teardown(void *args) {
-    teardown();
-
+    struct producer_ctx *context = args;
+    //context->quit = true;
+    pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->quit_event);
     return STATUS_SUCCESS;
 }
 
@@ -1884,7 +1835,6 @@ __attribute__((constructor)) static void initenv(){
 }
 
 static NTSTATUS _getenv(void *args) {
-
     //we are already getting the needed envs from initenv, there is no point in evaluating envs again, just assign a switch value to each and switch between values based on the requested env switch value.
     struct getenv_params *params = args;
     WINE_TRACE("Env triggered by PE side with value of %i\n",params->var);
@@ -2006,16 +1956,16 @@ static NTSTATUS get_d3dkmt_reqid(void *args) {
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] = {
-    _getenv,    startup,       _teardown,      create_source,
-    run_source, update_source, destroy_source, initpw,
+    _getenv, startup, create_source,
+    destroy_source, initpw,
     get_d3dkmt_reqid,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
 
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
-    _getenv,    startup,       _teardown,      create_source,
-    run_source, update_source, destroy_source, initpw,
+    _getenv, startup, create_source,
+    destroy_source, initpw,
     get_d3dkmt_reqid,
 };
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
