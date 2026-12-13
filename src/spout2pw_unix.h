@@ -51,7 +51,7 @@ struct receiver_params {
 
 WINE_DEFAULT_DEBUG_CHANNEL(spout2pw);
 
-typedef enum {WINE_VER_CHECK} env_check;
+typedef enum {WINE_VER_CHECK, DRIVER_LEGACY_CHECK} env_check;
 
 struct source_info {
     uint64_t resource_size;
@@ -69,6 +69,8 @@ struct source_info {
     int stride;
     uintptr_t kmt_handle;
     volatile uint32_t *changed; //for signaling to unix side if the texture is changed
+    volatile uint32_t *ready; //flag for loop is started and also errors
+    void *ret_source;
 };
 
 struct receiver_check_ret {
@@ -110,10 +112,6 @@ struct create_source_params {
     const char *sender_name;
     void *receiver;
     struct source_info *info;
-
-    // return
-    void *ret_source;
-    char *error_msg;
 };
 
 struct update_source_params {

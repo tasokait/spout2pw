@@ -883,7 +883,7 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
     if(res != VK_SUCCESS)
         ERR("dx vulkan memory binding failed: %d\n", res);
 
-    make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format != SPA_VIDEO_FORMAT_BGRA);
+    make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format == SPA_VIDEO_FORMAT_BGRA);
 
     res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
     vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
@@ -1724,7 +1724,7 @@ static NTSTATUS create_source(void *args){
     context->vk.dximage = NULL;
     context->vk.dxmemory = NULL;
 
-    src_params->ret_source = context;
+    //src_params->ret_source = context;
 
     if(import_texture(context)){
         ERR("texture import failed\n");
@@ -1780,6 +1780,10 @@ static NTSTATUS create_source(void *args){
     TRACE("created new pw stream connect state\n");
     context->reneg_event = pw_loop_add_idle(pw_main_loop_get_loop(context->loop), false, producer_reneg, context);
     context->quit_event = pw_loop_add_event(pw_main_loop_get_loop(context->loop), producer_quit, context);
+
+    TRACE("Flagging to PE side that everything is ready");
+    context->info->ret_source = context;
+    __atomic_exchange_n(context->info->ready, 1, __ATOMIC_ACQ_REL);
     TRACE("starting the new pw loop\n");
     pw_main_loop_run(context->loop);
 
@@ -1805,8 +1809,12 @@ static NTSTATUS create_source(void *args){
         close(context->info->dma_buf_fd);
         context->info->dma_buf_fd = -1;
     }
+    if (context->info->opaque_fd >= 0) {
+        close(context->info->opaque_fd);
+        context->info->opaque_fd = -1;
+    }
 
-    TRACE("destroying pipewire resoucer\n");
+    TRACE("destroying pipewire resources\n");
     pw_core_disconnect(context->core);
     pw_context_destroy(context->context);
     pw_main_loop_destroy(context->loop);
@@ -1825,6 +1833,7 @@ static NTSTATUS create_source(void *args){
 
 static NTSTATUS destroy_source(void *args) {
     struct producer_ctx *context = args;
+    TRACE("destroy source got called\n");
     //context->quit = true;
     pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->quit_event);
     return STATUS_SUCCESS;
@@ -1832,6 +1841,10 @@ static NTSTATUS destroy_source(void *args) {
 
 __attribute__((constructor)) static void initenv(){
     wine_ver = getenv("SPOUT2PW_WINE_BACKWARDS");
+    driver_legacy = getenv("SPOUT2PW_LEGACY_DRIVER");
+    if(driver_legacy && (strcasecmp(driver_legacy, "1") == 0)){
+
+    }
 }
 
 static NTSTATUS _getenv(void *args) {
@@ -1841,6 +1854,9 @@ static NTSTATUS _getenv(void *args) {
     switch(params->var){
         case WINE_VER_CHECK:
             params->val = wine_ver;
+            break;
+        case DRIVER_LEGACY_CHECK:
+            params->val = driver_legacy;
             break;
         default:
             params->val = 0;

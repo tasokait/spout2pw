@@ -51,7 +51,6 @@ static bool do_restart = false;
 
 struct receiver {
     char *name;
-    void *source;
     SPOUTDXTOC_RECEIVER *spout;
     HANDLE thread;
     struct source_info info;
@@ -532,22 +531,24 @@ static DWORD WINAPI receiver_thread(void *arg) {
 
     TRACE("Receiver thread starting for %s\n Creating source\n", receiver->name);
     NTSTATUS ret = UNIX_CALL(create_source, &params);
-    receiver->source = params.ret_source;
-    if (receiver->source) {
-
-    } else {
-        TRACE("Source creation failed: 0x%lx %s\n", ret, params.error_msg);
-        show_error(ret, params.error_msg);
-    }
-    TRACE("Receiver thread exiting for %s\n", receiver->name);
+    //TODO: error handle this
 
     return STATUS_SUCCESS;
 }
+
 //TODO: remove checks that were for receiver theread loops
 static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
     struct source_info ret = {.opaque_fd = -1};
+
+    int fd;
+    NTSTATUS status;
+    obj_handle_t unix_resource;
+    D3D11_TEXTURE2D_DESC1 dxmetadata;
+    uint32_t ret_size;
+    struct DxvkSharedTextureMetadata metadata;
+    struct shared_resource_info shared_resource_info;
 
     TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
 
@@ -567,21 +568,8 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
 
     TRACE("Sender %s: %dx%d fps=%f fmt=%d handle=0x%lx usage=0x%x changed=%d\n", receiver->name, info.width, info.height, info.fps,info.format, info.shareHandle, info.usage, info.changed);
 
-    ret.width = info.width;
-    ret.height = info.height;
-    ret.format = info.format;
     ret.usage = info.usage;
     ret.fps = info.fps;
-
-    /*if (!info.changed && !receiver->force_update)
-        return ret;*/
-
-    receiver->force_update = true;
-
-    int fd;
-    NTSTATUS status;
-    obj_handle_t unix_resource;
-    D3D11_TEXTURE2D_DESC1 dxmetadata;
 
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
         WARN("couldn't get metadata\n");
@@ -599,18 +587,6 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
 
     Sleep(50);
 
-    if (info.shareHandle != share_handle || info.width != dxmetadata.Width || info.height != dxmetadata.Height || info.format != dxmetadata.Format || info.usage != dxmetadata.Usage) {
-        WARN("Texture changed out under us, trying again later (0x%lx -> 0x%lx)\n",share_handle, info.shareHandle);
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
-        NtClose(memhandle);
-        return ret;
-    }
-
-    ret.width = info.width;
-    ret.height = info.height;
-    ret.format = info.format;
-    ret.usage = info.usage;
-
     TRACE("Update DX Texture\n");
     if (!SpoutDXToCUpdateDXTexture(spout, &info)) {
         WARN("Failed to update DX texture\n");
@@ -618,9 +594,6 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
         NtClose(memhandle);
         return ret;
     }
-
-    uint32_t ret_size;
-    struct DxvkSharedTextureMetadata metadata;
 
     if (!get_shared_metadata(memhandle, &metadata, sizeof(metadata), &ret_size)) {
         TRACE("-> metadata failed\n");
@@ -655,8 +628,6 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     ret.height = metadata.Height;
     ret.format = metadata.Format;
     ret.bind_flags = metadata.BindFlags;
-
-    struct shared_resource_info shared_resource_info;
 
 no_metadata:
     if (get_shared_info(memhandle, &shared_resource_info)) {
@@ -697,6 +668,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
     struct source_info ret = {.opaque_fd = -1};
+    D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
     TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
 
@@ -706,6 +678,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
         return ret;
     }
 
+    TRACE("getting spout info\n");
     bool spoutinfo;
 
     if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info, &vkchangexpect))) {
@@ -714,23 +687,14 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
         return ret;
     }
 
-    uintptr_t share_handle = info.shareHandle;
-
     TRACE("Sender %s: %dx%d fps=%f fmt=%d handle=0x%lx usage=0x%x changed=%d\n", receiver->name, info.width, info.height, info.fps, info.format, info.shareHandle, info.usage, info.changed);
 
-    ret.width = info.width;
-    ret.height = info.height;
-    ret.format = info.format;
     ret.usage = info.usage;
     ret.fps = info.fps;
 
-    /*if (!info.changed && !receiver->force_update)
-        return ret;*/
-
     receiver->force_update = true;
 
-    D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
-
+    TRACE("getting spout metadata\n");
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
         WARN("couldn't get metadata\n");
         return ret;
@@ -775,6 +739,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
     struct source_info ret = {.opaque_fd = -1};
+    D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
     TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
 
@@ -792,22 +757,13 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
         return ret;
     }
 
-    uintptr_t share_handle = info.shareHandle;
 
     TRACE("Sender %s: %dx%d fps=%f fmt=%d handle=0x%lx usage=0x%x changed=%d\n", receiver->name, info.width, info.height, info.fps, info.format, info.shareHandle, info.usage, info.changed);
 
-    ret.width = info.width;
-    ret.height = info.height;
-    ret.format = info.format;
     ret.usage = info.usage;
     ret.fps = info.fps;
-
-    /*if (!info.changed && !receiver->force_update)
-        return ret;*/
-
     receiver->force_update = true;
 
-    D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
         WARN("couldn't get metadata\n");
@@ -869,7 +825,7 @@ static void add_receiver(const char *name) {
     struct receiver *receiver = calloc(1, sizeof(struct receiver));
 
     receiver->name = strdup(name);
-    receiver->source = NULL;
+    receiver->info.ret_source = NULL;
     receiver->spout = spout;
     receiver->thread = NULL;
     num_receivers++;
@@ -878,18 +834,23 @@ static void add_receiver(const char *name) {
 
     struct source_info new_info = get_receiver_info(receiver);
     new_info.changed = calloc(1,sizeof(uint32_t));
+    new_info.ready = calloc(1,sizeof(uint32_t));
     ERR("PE after alloc: changed=%p\n", new_info.changed);
     InterlockedExchange((volatile LONG *)new_info.changed, 0);
+    InterlockedExchange((volatile LONG *)new_info.ready, 0);
     receiver->info = new_info;
     if (new_info.flags == RECEIVER_TEXTURE_UPDATED)
         receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
+    while(!InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0)){
+        TRACE("waiting for startup to provide a response\n");
+    }
     //TODO: error handle this
 }
 
 static void remove_receiver(struct receiver *receiver) {
     TRACE("Destroying source %s\n", receiver->name);
-    if (receiver->source)
-        UNIX_CALL(destroy_source, receiver->source);
+    if (receiver->info.ret_source)
+        UNIX_CALL(destroy_source, receiver->info.ret_source);
 
     TRACE("Joining thread for %s\n", receiver->name);
     if (receiver->thread)
@@ -911,6 +872,7 @@ free:
     TRACE("Done removing %s\n", receiver->name);
     free(receiver->name);
     free((void *)receiver->info.changed);
+    free((void *)receiver->info.ready);
     free(receiver);
 }
 
@@ -928,6 +890,7 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                     //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
                     //TODO: make it based on spout2 signal
                     struct source_info newinfo = get_receiver_info(receivers[i]);
+                    WARN("Texture changed out under us (0x%lx -> 0x%lx)\n",info.shareHandle, newinfo.kmt_handle);
                     receivers[i]->info.width = newinfo.width;
                     receivers[i]->info.height = newinfo.height;
                     receivers[i]->info.fps = newinfo.fps;
@@ -941,7 +904,6 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                 }
             }
         }
-
         SPOUTDXTOC_NAMELIST new_list = {0};
         SPOUTDXTOC_NAMELIST added = {0};
         SPOUTDXTOC_NAMELIST removed = {0};
@@ -956,8 +918,10 @@ static DWORD WINAPI sendernames_thread(void *arg) {
         for (uint32_t i = 0; i < removed.count; i++) {
             TRACE("Removed sender: %s\n", removed.list[i]);
             struct receiver *receiver = find_receiver(removed.list[i]);
-            if (receiver)
+            if (receiver){
+                TRACE("a receiver detected to be removed\n");
                 remove_receiver(receiver);
+            }
         }
 
         for (uint32_t i = 0; i < added.count; i++) {
