@@ -1458,8 +1458,8 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
 
     uint8_t buffer[1024];
     struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    const struct spa_pod *params[1];
     if(mod_prop && (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)){
+        const struct spa_pod *params[1];
         struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
         struct spa_fraction fps   = SPA_FRACTION(context->info->fps, 1);
 
@@ -1476,14 +1476,24 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
         pw_stream_update_params(context->stream, params, 1);
         return;
     }
+    const struct spa_pod *params[3];
     params[0] = spa_pod_builder_add_object(&pw_buffer,
                                             SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-                                            SPA_PARAM_BUFFERS_buffers,   SPA_POD_Int(1),
+                                            SPA_PARAM_BUFFERS_buffers,   SPA_POD_CHOICE_RANGE_Int(5, 3, 8),
                                             SPA_PARAM_BUFFERS_blocks,    SPA_POD_Int(1),
                                             SPA_PARAM_BUFFERS_size,      SPA_POD_Int(context->info->height * context->info->stride),
                                             SPA_PARAM_BUFFERS_stride,    SPA_POD_Int(context->info->stride),
                                             SPA_PARAM_BUFFERS_dataType,  SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf),
                                             NULL);
+    params[1] = spa_pod_builder_add_object(&pw_buffer,
+                                           SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+                                           SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline),
+                                           SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_sync_timeline)));
+
+    params[2] = spa_pod_builder_add_object(&pw_buffer,
+                                           SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+                                           SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+                                           SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
     pw_stream_update_params(context->stream, params, 1);
 }
 
@@ -1738,12 +1748,14 @@ static NTSTATUS create_source(void *args){
     context->core = pw_context_connect(context->context, NULL, 0);
     TRACE("created new pw core\n");
     char *desc;
+    char *name;
     assert(asprintf(&desc, "Spout2PW: %s", src_params->sender_name));
+    assert(asprintf(&name, "spout2pw.%s", src_params->sender_name));
     struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
                                                     PW_KEY_MEDIA_CLASS, "Stream/Output/Video",
                                                     PW_KEY_MEDIA_ROLE, "Production",
                                                     PW_KEY_PRIORITY_DRIVER, "1",
-                                                    PW_KEY_NODE_NAME, src_params->sender_name,
+                                                    PW_KEY_NODE_NAME, name,
                                                     PW_KEY_NODE_DESCRIPTION, desc,
                                                     PW_KEY_NODE_NICK, src_params->sender_name,
                                                     PW_KEY_MEDIA_NAME, src_params->sender_name,
