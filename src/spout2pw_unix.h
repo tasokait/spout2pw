@@ -70,6 +70,8 @@ struct source_info {
     uintptr_t kmt_handle;
     volatile uint32_t *changed; //for signaling to unix side if the texture is changed
     volatile uint32_t *ready; //flag for loop is started and also errors
+    uint64_t vk_image;
+    UINT type; //1 means using fd import and 0 means dxvk interop, I rather keep it unsigned int, so if any other type needed to be added, we can just add a typedef enum for it.
     void *ret_source;
 };
 
@@ -99,6 +101,8 @@ struct pw_consumer_shared{
     int vkfd; //owned by vulkan
     int ownfd; //owned by us for doing whatever we want with the fd, if needed.
     int dxfd; //owned by directx first, but it gonna disolve into vulkan after the function that set it returns
+    UINT type; //1 means using fd import and 0 means dxvk interop, I rather keep it unsigned int, so if any other type needed to be added, we can just add a typedef enum for it.
+    uint64_t vk_image;
     uintptr_t handle;
 };
 

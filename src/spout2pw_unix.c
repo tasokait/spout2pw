@@ -601,7 +601,7 @@ static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destin
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .dstOffsets = {{0, 0, 0}, { width, height, 1}},
         };
-        vkCmdBlitImage(vk->cmbuf,source , VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &blit, VK_FILTER_NEAREST);
+        vkCmdBlitImage(vk->cmbuf, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &blit, VK_FILTER_NEAREST);
     }
     vkCmdPipelineBarrier(vk->cmbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &vk->after);
     res = vkEndCommandBuffer(vk->cmbuf);
@@ -673,14 +673,16 @@ static void consumer_on_remove_buffer(void *data, struct pw_buffer *pwbuf){
         vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &(context->vk.cmbuf));
         vkDestroyFence(context->vk.device, context->vk.fence, NULL);
         vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
-        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
         vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
-        vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+        if(context->shared_data.type){
+            vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+            vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+            context->shared_data.dxfd = -1;
+        }
         close(context->shared_data.ownfd);
         context->shared_data.pwfd = -1;
         context->shared_data.vkfd = -1;
         context->shared_data.ownfd = -1;
-        context->shared_data.dxfd = -1;
         context->is_initialized = false;
     }
     TRACE("buffer data destroyed\n");
@@ -823,65 +825,69 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
     KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
     TRACE("spout sender creation was successful, attempting to import it...\n");
 
-    VkExternalMemoryImageCreateInfo dx_ext_img = {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkImageCreateInfo dx_img_info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = &dx_ext_img,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_B8G8R8A8_UNORM,
-        .extent = {context->shared_data.width, context->shared_data.height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
-    };
+    if(context->shared_data.type){
+        VkExternalMemoryImageCreateInfo dx_ext_img = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        };
+        VkImageCreateInfo dx_img_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &dx_ext_img,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = {context->shared_data.width, context->shared_data.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+        };
 
-    TRACE("dx image creation...\n");
-    res = vkCreateImage(context->vk.device, &dx_img_info, NULL, &(context->vk.dximage));
-    if(res != VK_SUCCESS)
-        ERR("vulkan image creation allocation failed: %d\n", res);
-    const VkImageMemoryRequirementsInfo2 dx_img_reqs_info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-        .image = context->vk.dximage,
-    };
-    VkMemoryRequirements2 dx_mem_reqs = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-    };
+        TRACE("dx image creation...\n");
+        res = vkCreateImage(context->vk.device, &dx_img_info, NULL, &(context->vk.dximage));
+        if(res != VK_SUCCESS)
+            ERR("vulkan image creation allocation failed: %d\n", res);
+        const VkImageMemoryRequirementsInfo2 dx_img_reqs_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+            .image = context->vk.dximage,
+        };
+        VkMemoryRequirements2 dx_mem_reqs = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        };
 
-    context->vk.vkGetImageMemoryRequirements2KHR(context->vk.device, &dx_img_reqs_info, &dx_mem_reqs);
+        context->vk.vkGetImageMemoryRequirements2KHR(context->vk.device, &dx_img_reqs_info, &dx_mem_reqs);
 
-    VkImportMemoryFdInfoKHR dx_import = {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-        .fd = context->shared_data.dxfd,
-    };
+        VkImportMemoryFdInfoKHR dx_import = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+            .fd = context->shared_data.dxfd,
+        };
 
-    uint32_t dx_memory_type_bits = dx_mem_reqs.memoryRequirements.memoryTypeBits;
+        uint32_t dx_memory_type_bits = dx_mem_reqs.memoryRequirements.memoryTypeBits;
 
-    if (context->vk.preferredMemoryTypeBits & dx_memory_type_bits)
-        dx_memory_type_bits &= context->vk.preferredMemoryTypeBits;
+        if (context->vk.preferredMemoryTypeBits & dx_memory_type_bits)
+            dx_memory_type_bits &= context->vk.preferredMemoryTypeBits;
 
-    VkMemoryAllocateInfo dx_alloc_info = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &dx_import,
-        .allocationSize = dx_mem_reqs.memoryRequirements.size,
-        .memoryTypeIndex = ffs(dx_memory_type_bits) - 1,
-    };
+        VkMemoryAllocateInfo dx_alloc_info = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &dx_import,
+            .allocationSize = dx_mem_reqs.memoryRequirements.size,
+            .memoryTypeIndex = ffs(dx_memory_type_bits) - 1,
+        };
 
-    TRACE("dx memory allocation...\n");
-    res = vkAllocateMemory(context->vk.device, &dx_alloc_info, NULL, &(context->vk.dxmemory));
-    if(res != VK_SUCCESS)
-        ERR("dx vulkan memory allocation failed: %d\n", res);
-    TRACE("dx memory binding...\n");
-    vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0);
-    if(res != VK_SUCCESS)
-        ERR("dx vulkan memory binding failed: %d\n", res);
+        TRACE("dx memory allocation...\n");
+        res = vkAllocateMemory(context->vk.device, &dx_alloc_info, NULL, &(context->vk.dxmemory));
+        if(res != VK_SUCCESS)
+            ERR("dx vulkan memory allocation failed: %d\n", res);
+        TRACE("dx memory binding...\n");
+        vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0);
+        if(res != VK_SUCCESS)
+            ERR("dx vulkan memory binding failed: %d\n", res);
+    }else{
+        context->vk.dximage = (VkImage)context->shared_data.vk_image;
+    }
 
     make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format == SPA_VIDEO_FORMAT_BGRA);
 
@@ -1116,8 +1122,134 @@ static struct format_alpha dx_to_vkformat(uint32_t format) {
     }
 }
 
+static int init_pwtexture(struct producer_ctx *context){
+    VkDrmFormatModifierPropertiesListEXT mod_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 fmt_props = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &mod_list,
+    };
+
+    struct format_alpha fmt_alpha = dx_to_vkformat(context->info->format);
+
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    mod_list.pDrmFormatModifierProperties = malloc(mod_list.drmFormatModifierCount * sizeof(VkDrmFormatModifierPropertiesEXT));
+
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    VkExternalMemoryImageCreateInfo external_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+
+    uint64_t *modifiers = malloc(mod_list.drmFormatModifierCount * sizeof(uint64_t));
+    for (uint32_t i = 0; i < mod_list.drmFormatModifierCount; i++)
+        modifiers[i] = mod_list.pDrmFormatModifierProperties[i].drmFormatModifier;
+
+    VkImageDrmFormatModifierListCreateInfoEXT mod_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+        .drmFormatModifierCount = mod_list.drmFormatModifierCount,
+        .pDrmFormatModifiers = modifiers,
+        .pNext = &external_info,
+    };
+
+    VkImageCreateInfo image_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &mod_info,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = fmt_alpha.format,
+        .extent = { context->info->width, context->info->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage);
+
+    free(mod_list.pDrmFormatModifierProperties);
+    free(modifiers);
+
+    VkImageMemoryRequirementsInfo2 mem_reqs_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = context->vk.pwimage,
+    };
+
+    VkMemoryRequirements2 mem_reqs = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+    };
+
+    context->vk.vkGetImageMemoryRequirements2KHR(context->vk.device, &mem_reqs_info, &mem_reqs);
+
+    vkGetImageMemoryRequirements2(context->vk.device, &mem_reqs_info, &mem_reqs);
+
+    VkMemoryRequirements *mem_reqs2 = &mem_reqs.memoryRequirements;
+
+    uint32_t memory_type_index = UINT32_MAX;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    vkGetPhysicalDeviceMemoryProperties(physDevice, &mem_props);
+
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+        if ((mem_reqs2->memoryTypeBits & (1u << i)) &&
+            (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            memory_type_index = i;
+        break;
+            }
+    }
+    if (memory_type_index == UINT32_MAX) {
+        // fallback: any type that satisfies the bits
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+            if (mem_reqs2->memoryTypeBits & (1u << i)) {
+                memory_type_index = i;
+                break;
+            }
+        }
+    }
+    VkExportMemoryAllocateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+
+    VkMemoryAllocateInfo alloc_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &export_info,
+        .allocationSize = mem_reqs2->size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkResult res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory);
+    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
+
+    VkMemoryGetFdInfoKHR fd_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = context->vk.pwmemory,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd);
+
+    VkImageDrmFormatModifierPropertiesEXT mod_props = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+    };
+    context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props);
+
+    VkImageSubresource sub = {
+        .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+        .mipLevel = 0,
+        .arrayLayer = 0,
+    };
+    VkSubresourceLayout layout;
+    vkGetImageSubresourceLayout(context->vk.device, context->vk.pwimage, &sub, &layout);
+    context->info->modifier = mod_props.drmFormatModifier;
+    context->info->stride = layout.rowPitch;
+
+    context->info->offset = layout.offset;
+
+    return 0;
+}
+
 static int import_texture(struct producer_ctx *context) {
-    create_vkdevice(&context->vk);
     VkResult result;
     int fd = -1;
 
@@ -1362,14 +1494,18 @@ static void producer_reneg(void *data){
     vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &(context->vk.cmbuf));
     vkDestroyFence(context->vk.device, context->vk.fence, NULL);
     vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
-    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
     vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
-    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
-    close(context->info->dma_buf_fd);
-    context->info->dma_buf_fd = -1;
     context->update = true;
     context->buffer_configured = false;
-    import_texture(context);
+    if(context->info->type){
+        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+        vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+        close(context->info->dma_buf_fd);
+        context->info->dma_buf_fd = -1;
+        import_texture(context);
+    }else{
+      context->vk.dximage = (VkImage)context->info->vk_image;
+    }
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
 
@@ -1735,12 +1871,17 @@ static NTSTATUS create_source(void *args){
     context->vk.dxmemory = NULL;
 
     //src_params->ret_source = context;
-
-    if(import_texture(context)){
-        ERR("texture import failed\n");
-        goto free_source;
+    create_vkdevice(&context->vk);
+    if(context->info->type){
+        if(import_texture(context)){
+            ERR("texture import failed\n");
+            goto free_source;
+        }
+    }else{
+        init_pwtexture(context);
+        context->vk.dximage = (VkImage)context->info->vk_image;
+        make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
     }
-
     context->loop = pw_main_loop_new(NULL);
     TRACE("created new pw loop\n");
     context->context = pw_context_new(pw_main_loop_get_loop(context->loop), NULL, 0);
@@ -1793,7 +1934,7 @@ static NTSTATUS create_source(void *args){
     context->reneg_event = pw_loop_add_idle(pw_main_loop_get_loop(context->loop), false, producer_reneg, context);
     context->quit_event = pw_loop_add_event(pw_main_loop_get_loop(context->loop), producer_quit, context);
 
-    TRACE("Flagging to PE side that everything is ready");
+    TRACE("Flagging to PE side that everything is ready\n");
     context->info->ret_source = context;
     __atomic_exchange_n(context->info->ready, 1, __ATOMIC_ACQ_REL);
     TRACE("starting the new pw loop\n");

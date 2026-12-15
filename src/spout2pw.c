@@ -87,11 +87,150 @@ struct DxvkSharedTextureMetadata {
     D3D11_TEXTURE_LAYOUT TextureLayout;
 };
 
+// Matches modern DXVK specification layouts for parsing tiled texture assets
+typedef struct {
+    uint32_t sampleCount;
+    uint32_t layoutType; // 0 = Linear, 1 = Tiled/Optimal
+    uint32_t tiling;     // VK_IMAGE_TILING_OPTIMAL
+    uint32_t format;     // Underlying Vulkan format id mapping
+    uint64_t modifier;   // DRM memory layout modifier attributes
+} DXVK_Image_Layout_Private;
+
+// Pre-declare structures for compilation order
+typedef struct IDXGIVkInteropDevice IDXGIVkInteropDevice;
+typedef struct IDXGIVkInteropSurface IDXGIVkInteropSurface;
+typedef struct IDXGIVkInteropSurfaceVtbl {
+    // IUnknown Core Methods
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(IDXGIVkInteropSurface *This,
+                                               REFIID riid, void **ppvObject);
+    ULONG(STDMETHODCALLTYPE *AddRef)(IDXGIVkInteropSurface *This);
+    ULONG(STDMETHODCALLTYPE *Release)(IDXGIVkInteropSurface *This);
+
+    // DXVK Custom Surface Methods
+    void(STDMETHODCALLTYPE *GetDevice)(IDXGIVkInteropSurface *This,
+                                       void **ppDevice);
+
+    // This is the bulletproof method to extract the correct VkImage!
+    void(STDMETHODCALLTYPE *GetVkImage)(IDXGIVkInteropSurface *This,
+                                        uint64_t *pImage, void *pLayout,
+                                        void *pFormatInfo);
+} IDXGIVkInteropSurfaceVtbl;
+
+struct IDXGIVkInteropSurface {
+    IDXGIVkInteropSurfaceVtbl *lpVtbl;
+};
+
+typedef VkResult (*PFN_vkCreateBuffer_Flat)(
+    VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+    const void *pAllocator, uint64_t *pBuffer);
+typedef VkResult (*PFN_vkAllocateMemory_Flat)(
+    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    const void *pAllocator, uint64_t *pMemory);
+typedef VkResult (*PFN_vkBindBufferMemory_Flat)(VkDevice device,
+                                                uint64_t buffer,
+                                                uint64_t memory,
+                                                uint64_t memoryOffset);
+typedef void (*PFN_vkGetBufferMemoryRequirements_Flat)(
+    VkDevice device, uint64_t buffer,
+    VkMemoryRequirements *pMemoryRequirements);
+typedef VkResult (*PFN_vkMapMemory_Flat)(VkDevice device, uint64_t memory,
+                                         uint64_t offset, uint64_t size,
+                                         uint32_t flags, void **ppData);
+typedef void (*PFN_vkUnmapMemory_Flat)(VkDevice device, uint64_t memory);
+
+typedef VkResult (*PFN_vkCreateCommandPool_Flat)(
+    VkDevice device, const VkCommandPoolCreateInfo *pCreateInfo,
+    const void *pAllocator, uint64_t *pCommandPool);
+typedef VkResult (*PFN_vkAllocateCommandBuffers_Flat)(
+    VkDevice device, const VkCommandBufferAllocateInfo *pAllocateInfo,
+    VkCommandBuffer *pCommandBuffers);
+typedef VkResult (*PFN_vkBeginCommandBuffer_Flat)(
+    VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo *pBeginInfo);
+typedef VkResult (*PFN_vkEndCommandBuffer_Flat)(VkCommandBuffer commandBuffer);
+typedef void (*PFN_vkCmdCopyImageToBuffer_Flat)(
+    VkCommandBuffer commandBuffer, uint64_t srcImage, uint32_t srcImageLayout,
+    uint64_t dstBuffer, uint32_t regionCount,
+    const VkBufferImageCopy *pRegions);
+typedef VkResult (*PFN_vkQueueSubmit_Flat)(VkQueue queue, uint32_t submitCount,
+                                           const VkSubmitInfo *pSubmits,
+                                           VkFence fence);
+typedef VkResult (*PFN_vkQueueWaitIdle_Flat)(VkQueue queue);
+
+// Precise vtable layout of DXVK Device Interop, which exposes
+// TransitionSurfaceLayout
+typedef struct IDXGIVkInteropDevice1Vtbl {
+    // IUnknown Core Methods
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(IDXGIVkInteropDevice *This,
+                                               REFIID riid, void **ppvObject);
+    ULONG(STDMETHODCALLTYPE *AddRef)(IDXGIVkInteropDevice *This);
+    ULONG(STDMETHODCALLTYPE *Release)(IDXGIVkInteropDevice *This);
+
+    // DXVK Custom Device Interop Methods
+    void(STDMETHODCALLTYPE *GetVulkanHandles)(IDXGIVkInteropDevice *This,
+                                              VkInstance *pInstance,
+                                              VkPhysicalDevice *pPhysDev,
+                                              VkDevice *pDevice);
+    void(STDMETHODCALLTYPE *GetSubmissionQueue)(IDXGIVkInteropDevice *This,
+                                                void *pQueue,
+                                                uint32_t *pQueueFamilyIndex);
+
+    // This method implicitly casts a D3D Texture handle into a Surface layout
+    // pointer
+    void(STDMETHODCALLTYPE *TransitionSurfaceLayout)(
+        IDXGIVkInteropDevice *This, void *pSurface,
+        const VkImageSubresourceRange *pSubresources, uint32_t OldLayout,
+        uint32_t NewLayout);
+
+    void(STDMETHODCALLTYPE *FlushRenderingCommands)(IDXGIVkInteropDevice *This);
+    void(STDMETHODCALLTYPE *LockSubmissionQueue)(IDXGIVkInteropDevice *This);
+    void(STDMETHODCALLTYPE *ReleaseSubmissionQueue)(IDXGIVkInteropDevice *This);
+    void(STDMETHODCALLTYPE *GetSubmissionQueue1)(IDXGIVkInteropDevice *This,
+                                                 void *pQueue,
+                                                 uint32_t *pQueueIndex,
+                                                 uint32_t *pQueueFamilyIndex);
+    HRESULT(STDMETHODCALLTYPE *CreateTexture2DFromVkImage)(
+        IDXGIVkInteropDevice *This, const D3D11_TEXTURE2D_DESC *pDesc,
+        VkImage vkImage, ID3D11Texture2D **ppTexture2D);
+} IDXGIVkInteropDevice1Vtbl;
+
+struct IDXGIVkInteropDevice {
+    IDXGIVkInteropDevice1Vtbl *lpVtbl;
+};
+
+// Target GUID definitions initialized explicitly for C compilation
+static const GUID IID_IDXGIDevice_C = {
+    0x54ec77fa,
+    0x1377,
+    0x44e6,
+    {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+static const GUID IID_IDXGIVkInteropDevice_C = {
+    0xe2ef5fa5,
+    0xdc21,
+    0x4af7,
+    {0x90, 0xc4, 0xf6, 0x7e, 0xf6, 0xa0, 0x93, 0x23}};
+static const GUID IID_IDXGIVkInteropSurface_C = {
+    0x5546cf8c,
+    0x77e7,
+    0x4341,
+    {0xb0, 0x5d, 0x8d, 0x4d, 0x50, 0x00, 0xe7, 0x7d}};
+
+// Standard GUID for Direct3D 11's modern device interop layer
+static const GUID IID_ID3D11Device1_C = {
+    0xa04b27f1,
+    0x50c2,
+    0x47f6,
+    {0x87, 0x93, 0xc4, 0x73, 0xbf, 0x4d, 0xb8, 0x83}};
+static const GUID IID_ID3D11Resource_C = {
+    0xdc8e6344,
+    0x2486,
+    0x4c74,
+    {0xba, 0x44, 0x05, 0xc4, 0x3e, 0x6a, 0xaa, 0x24}};
 static inline void init_unicode_string(UNICODE_STRING *str, const WCHAR *data) {
     str->Length = wcslen(data) * sizeof(WCHAR);
     str->MaximumLength = str->Length + sizeof(WCHAR);
     str->Buffer = (WCHAR *)data;
 }
+
 static struct source_info (*get_receiver_info) (struct receiver *receiver);
 static NTSTATUS WINAPI (*create_spout_sender) (void *args, ULONG size);
 void show_error(HRESULT res, const char *msg) {
@@ -451,6 +590,7 @@ static NTSTATUS WINAPI kmt_create_spout_sender(void *args, ULONG size){
     obj_handle_t unix_resource;
     DeviceIoControl(memhandle,IOCTL_SHARED_GPU_RESOURCE_GET_UNIX_RESOURCE,NULL, 0, &unix_resource, sizeof(unix_resource),NULL,NULL);
     wine_server_handle_to_fd(wine_server_ptr_handle(unix_resource),GENERIC_ALL, &consumer->dxfd, NULL);
+    consumer->type = 1;
     NtClose(wine_server_ptr_handle(unix_resource));
     NtClose(memhandle);
     return STATUS_SUCCESS;
@@ -473,6 +613,114 @@ static NTSTATUS WINAPI vk_create_spout_sender(void *args, ULONG size){
     if(sendernames_thread_handle)
         ResumeThread(sendernames_thread_handle);
     consumer->dxfd = kmtovk(consumer->handle);
+    consumer->type = 1;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS WINAPI interop_create_spout_sender(void *args, ULONG size){
+    struct receiver_params *params = args;
+    struct pw_consumer_shared *consumer = params->receiver;
+    //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
+    if(sendernames_thread_handle)
+        SuspendThread(sendernames_thread_handle);
+    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spout_names, &(consumer->handle));
+    SPOUTDXTOC_NAMELIST new_list = {0};
+    SPOUTDXTOC_NAMELIST added = {0};
+    SPOUTDXTOC_NAMELIST removed = {0};
+    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCNamelistClear(&added);
+    SpoutDXToCNamelistClear(&removed);
+    list = new_list;
+    if(sendernames_thread_handle)
+        ResumeThread(sendernames_thread_handle);
+
+    ID3D11Texture2D *sharedTexture = NULL;
+
+    if (SpoutDXToCGetSenderTexture(consumer->spout_sender, (LONG_PTR **)&sharedTexture)) {
+        TRACE("Got texture: %lx\n", PtrToUlong(sharedTexture));
+    } else {
+        WARN("Failed to get texture\n");
+    }
+
+    D3D11_TEXTURE2D_DESC pDesc;
+    sharedTexture->lpVtbl->GetDesc(sharedTexture, &pDesc);
+    TRACE("bind desc: %dx\n", pDesc.BindFlags);
+
+    ID3D11Device *pDevice = NULL;
+    ID3D11DeviceContext *pContext = NULL;
+    IDXGIVkInteropDevice *pDxvkInterop = NULL;
+    VkInstance vkInstance = NULL;
+    VkPhysicalDevice vkPhysDev = NULL;
+    VkDevice vkDevice = NULL;
+
+    if (pDevice == NULL) {
+        if (!SpoutDXToCGetSenderDXDevice(consumer->spout_sender, &pDevice)) {
+            ERR("[-] Error: Failed to fetch DXVK Device from Spout!\n");
+            //return false;
+        }
+    }
+    if (pContext == NULL) {
+        pDevice->lpVtbl->GetImmediateContext(pDevice, &pContext);
+    }
+    if (pDxvkInterop == NULL) {
+        IDXGIDevice *pDxgiDevice = NULL;
+        pDevice->lpVtbl->QueryInterface(pDevice, &IID_IDXGIDevice_C,
+                                        (void **)&pDxgiDevice);
+
+        HRESULT hr = pDxgiDevice->lpVtbl->QueryInterface(pDxgiDevice, &IID_IDXGIVkInteropDevice_C, (void **)&pDxvkInterop);
+        pDxgiDevice->lpVtbl->Release(pDxgiDevice);
+        if (FAILED(hr)) {
+            ERR("[-] Error: Failed to fetch DXVK Device Interop! Check overrides.\n");
+            //return false;
+        }
+    }
+    TRACE("Looks like we got the VK Device Interop!\n");
+
+    // Extract underlying handles safely via structural tracking offsets
+    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
+        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance, &vkPhysDev, &vkDevice);
+    }
+    TRACE("pe dev=%p first qword=%#llx\n", vkDevice, *(unsigned long long *)vkDevice);
+    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
+        ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p",vkInstance, vkPhysDev, vkDevice);
+        //return false;
+    }
+    //return true;
+
+    // =========================================================================
+    // Route through IDXGIResource first to securely fetch Interop
+    // Surface
+    // =========================================================================
+    IDXGIVkInteropSurface *pDxvkSurface = NULL;
+    HRESULT hr = sharedTexture->lpVtbl->QueryInterface(sharedTexture, &IID_IDXGIVkInteropSurface_C, (void **)&pDxvkSurface);
+    if (FAILED(hr)) {
+        ERR("Fatal Error: D3D11 Texture directly rejected IDXGIVkInteropSurface mapping.\n");
+        return 0;
+    }
+
+    // =========================================================================
+    // Safe Extraction via Official DXVK Vtable Method
+    // =========================================================================
+    uint64_t flatSrcVkImage = 0;
+    DXVK_Image_Layout_Private dxvkImageLayout = {0};
+
+    // Pass a pointer to our flat integer variable to receive the real handle
+    pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
+    /*VkQueue q;
+    uint32_t qfamily, qindex;
+    pDxvkInterop->lpVtbl->GetSubmissionQueue1(pDxvkInterop, &q, &qfamily, &qindex);
+
+    consumer->vk_device = (uint64_t)(uintptr_t)vkDevice;
+    consumer->vk_queue = (uint64_t)(uintptr_t)q;
+    consumer->vk_qfamily = qfamily;*/
+
+    TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
+
+    pDxvkInterop->lpVtbl->Release(pDxvkInterop);
+    vkchangexpect = num_receivers;
+
+    consumer->vk_image = flatSrcVkImage;
+    consumer->type = 0;
     return STATUS_SUCCESS;
 }
 static NTSTATUS WINAPI ABI_create_spout_sender(void *args, ULONG size){
@@ -493,6 +741,7 @@ static NTSTATUS WINAPI ABI_create_spout_sender(void *args, ULONG size){
     if(sendernames_thread_handle)
         ResumeThread(sendernames_thread_handle);
     consumer->dxfd = d3dkmt_fd_wine_ABI_Sender(consumer->spout_sender ,consumer->handle);
+    consumer->type = 1;
     return STATUS_SUCCESS;
 }
 static NTSTATUS WINAPI destroy_spout_sender(void *args, ULONG size){
@@ -529,11 +778,162 @@ static DWORD WINAPI receiver_thread(void *arg) {
         .info = &(receiver->info),
     };
 
-    TRACE("Receiver thread starting for %s\n Creating source\n", receiver->name);
+    TRACE("Receiver thread starting for %s, Creating source\n", receiver->name);
     NTSTATUS ret = UNIX_CALL(create_source, &params);
     //TODO: error handle this
 
     return STATUS_SUCCESS;
+}
+
+static struct source_info get_receiver_info_interop (struct receiver *receiver){
+    SPOUTDXTOC_RECEIVER *spout = receiver->spout;
+    SPOUTDXTOC_SENDERINFO info;
+    struct source_info ret = {.opaque_fd = -1};
+    D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
+
+    TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
+
+    if (!SpoutDXToCIsConnected(spout)) {
+        ret.flags = RECEIVER_DISCONNECTED;
+        TRACE("-> Not connected\n");
+        return ret;
+    }
+
+    TRACE("getting spout info\n");
+    bool spoutinfo;
+
+    if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info, &vkchangexpect))) {
+        ret.flags = RECEIVER_DISCONNECTED;
+        TRACE("-> Failed to get sender info (disconnected?)\n");
+        return ret;
+    }
+
+    TRACE("Sender %s: %dx%d fps=%f fmt=%d handle=0x%lx usage=0x%x changed=%d\n", receiver->name, info.width, info.height, info.fps, info.format, info.shareHandle, info.usage, info.changed);
+
+    ret.usage = info.usage;
+    ret.fps = info.fps;
+
+    receiver->force_update = true;
+
+    TRACE("getting spout metadata\n");
+    if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
+        WARN("couldn't get metadata\n");
+        return ret;
+    }
+
+    ret.width = dxmetadata.Width;
+    ret.height = dxmetadata.Height;
+    ret.format = dxmetadata.Format;
+    ret.bind_flags = dxmetadata.BindFlags;
+
+    TRACE("DX texture metadata:\n");
+    TRACE("Width          = %d\n", dxmetadata.Width);
+    TRACE("Height         = %d\n", dxmetadata.Height);
+    TRACE("MipLevels      = %d\n", dxmetadata.MipLevels);
+    TRACE("ArraySize      = %d\n", dxmetadata.ArraySize);
+    TRACE("Format         = %d\n", dxmetadata.Format);
+    TRACE("SampleDesc     = %d, %d\n", dxmetadata.SampleDesc.Count, dxmetadata.SampleDesc.Quality);
+    TRACE("Usage          = %d\n", dxmetadata.Usage);
+    TRACE("BindFlags      = 0x%x\n", dxmetadata.BindFlags);
+    TRACE("CPUAccessFlags = 0x%x\n", dxmetadata.CPUAccessFlags);
+    TRACE("MiscFlags      = 0x%x\n", dxmetadata.MiscFlags);
+    TRACE("TextureLayout  = %d\n", dxmetadata.TextureLayout);
+
+    ID3D11Texture2D *sharedTexture = NULL;
+
+    if (SpoutDXToCGetReceiverTexture(spout, (LONG_PTR **)&sharedTexture)) {
+        TRACE("Got texture: %lx\n", PtrToUlong(sharedTexture));
+    } else {
+        WARN("Failed to get texture\n");
+    }
+
+    ID3D11Device *pDevice = NULL;
+    ID3D11DeviceContext *pContext = NULL;
+    IDXGIVkInteropDevice *pDxvkInterop = NULL;
+    VkInstance vkInstance = NULL;
+    VkPhysicalDevice vkPhysDev = NULL;
+    VkDevice vkDevice = NULL;
+
+    if (pDevice == NULL) {
+        if (!SpoutDXToCGetReceiverDXDevice(spout, &pDevice)) {
+            ERR("[-] Error: Failed to fetch DXVK Device from Spout!\n");
+            //return false;
+        }
+    }
+    if (pContext == NULL) {
+        pDevice->lpVtbl->GetImmediateContext(pDevice, &pContext);
+    }
+    if (pDxvkInterop == NULL) {
+        IDXGIDevice *pDxgiDevice = NULL;
+        pDevice->lpVtbl->QueryInterface(pDevice, &IID_IDXGIDevice_C, (void **)&pDxgiDevice);
+
+        HRESULT hr = pDxgiDevice->lpVtbl->QueryInterface(pDxgiDevice, &IID_IDXGIVkInteropDevice_C, (void **)&pDxvkInterop);
+        pDxgiDevice->lpVtbl->Release(pDxgiDevice);
+        if (FAILED(hr)) {
+            ERR("[-] Error: Failed to fetch DXVK Device Interop! Check overrides.\n");
+            //return false;
+        }
+    }
+    TRACE("Looks like we got the VK Device Interop!\n");
+
+    // Extract underlying handles safely via structural tracking offsets
+    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
+        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance,
+                                               &vkPhysDev, &vkDevice);
+    }
+    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
+        ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p",
+        vkInstance, vkPhysDev, vkDevice);
+        //return false;
+    }
+    //return true;
+
+    D3D11_TEXTURE2D_DESC pDesc;
+    sharedTexture->lpVtbl->GetDesc(sharedTexture, &pDesc);
+    TRACE("bind desc: %dx\n", pDesc.BindFlags);
+
+    ret.bind_flags = pDesc.BindFlags;
+    ret.width = pDesc.Width;
+    ret.height = pDesc.Height;
+    ret.usage = pDesc.Usage;
+    ret.format = pDesc.Format;
+
+    // =========================================================================
+    // Route through IDXGIResource first to securely fetch Interop
+    // Surface
+    // =========================================================================
+    IDXGIVkInteropSurface *pDxvkSurface = NULL;
+    HRESULT hr = sharedTexture->lpVtbl->QueryInterface(sharedTexture, &IID_IDXGIVkInteropSurface_C, (void **)&pDxvkSurface);
+    if (FAILED(hr)) {
+        ERR("Fatal Error: D3D11 Texture directly rejected IDXGIVkInteropSurface mapping.\n");
+        //return 0;
+    }
+
+    // =========================================================================
+    // Safe Extraction via Official DXVK Vtable Method
+    // =========================================================================
+    uint64_t flatSrcVkImage = 0;
+    DXVK_Image_Layout_Private dxvkImageLayout = {0};
+
+    // Pass a pointer to our flat integer variable to receive the real handle
+    pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
+
+    TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
+
+    pDxvkInterop->lpVtbl->Release(pDxvkInterop);
+
+    ret.vk_image= flatSrcVkImage;
+
+    if(!ret.vk_image){
+        ERR("Could not extract vk-image\n");
+    }
+
+    ret.type = 0;
+
+    vkchangexpect = num_receivers;
+    ret.flags |= RECEIVER_TEXTURE_UPDATED;
+
+    return ret;
 }
 
 //TODO: remove checks that were for receiver theread loops
@@ -660,6 +1060,7 @@ no_resource_size:
     ret.opaque_fd = fd;
     ret.flags |= RECEIVER_TEXTURE_UPDATED;
     receiver->force_update = false;
+    ret.type = 1;
 
     return ret;
 }
@@ -730,6 +1131,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
 
     ret.opaque_fd = fd;
     ret.flags |= RECEIVER_TEXTURE_UPDATED;
+    ret.type = 1;
     receiver->force_update = false;
 
     return ret;
@@ -800,6 +1202,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 
     ret.opaque_fd = fd;
     ret.flags |= RECEIVER_TEXTURE_UPDATED;
+    ret.type = 1;
     receiver->force_update = false;
 
     return ret;
@@ -899,7 +1302,10 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                     receivers[i]->info.usage = newinfo.usage;
                     receivers[i]->info.bind_flags = newinfo.bind_flags;
                     receivers[i]->info.resource_size = newinfo.resource_size;
-                    receivers[i]->info.opaque_fd = newinfo.opaque_fd;
+                    if(receivers[i]->info.type)
+                        receivers[i]->info.opaque_fd = newinfo.opaque_fd;
+                    else
+                        receivers[i]->info.vk_image = newinfo.vk_image;
                     InterlockedExchange((volatile LONG *)receivers[i]->info.changed, 1);
                 }
             }
@@ -1019,6 +1425,13 @@ static void WINAPI ServiceMain(DWORD argc, LPWSTR *argv) {
     }
 
 restart:
+    const char* legacy_der = PE_getenv(DRIVER_LEGACY_CHECK);
+    int driver_compat = atoi(legacy_der);
+    if(driver_compat){
+        get_receiver_info = get_receiver_info_interop;
+        create_spout_sender = interop_create_spout_sender;
+        goto starting;
+    }
     const char* wine_ver = PE_getenv(WINE_VER_CHECK);
     int wine_compat= atoi(wine_ver);
     //this is mostly for keeping backwards compatibility, the routes of getting fd is being changed by function pointers based on environment variable of SPOUT2PW_WINE_BACKWARDS, with function pointers.
@@ -1042,21 +1455,20 @@ restart:
             NTSTATUS status = D3DKMTEscape(&wine_esc);
             if(status == STATUS_NO_MEMORY){
                 ERR("wine version is not recognized\n");
-                goto stop;
+                break;
             }
             get_receiver_info = get_receiver_info_ABI;
             create_spout_sender = ABI_create_spout_sender;
         }
     }
 
+    starting:
     // NOTE: There is no point continuing if it is.
     spout_names = SpoutDXToCNewSenderNames();
     if (spout_names == NULL) {
         msg = "Error initializing spoutdxtoc.dll";
         goto stop;
     }
-
-    //TRACE("Starting up libfunnel\n");
 
     struct startup_params params = {
         .create_spout_sender = (UINT_PTR)create_spout_sender,
