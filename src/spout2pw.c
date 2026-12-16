@@ -706,17 +706,13 @@ static NTSTATUS WINAPI interop_create_spout_sender(void *args, ULONG size){
 
     // Pass a pointer to our flat integer variable to receive the real handle
     pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
-    /*VkQueue q;
-    uint32_t qfamily, qindex;
-    pDxvkInterop->lpVtbl->GetSubmissionQueue1(pDxvkInterop, &q, &qfamily, &qindex);
-
-    consumer->vk_device = (uint64_t)(uintptr_t)vkDevice;
-    consumer->vk_queue = (uint64_t)(uintptr_t)q;
-    consumer->vk_qfamily = qfamily;*/
 
     TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
 
     pDxvkInterop->lpVtbl->Release(pDxvkInterop);
+    pDxvkSurface->lpVtbl->Release(pDxvkSurface);
+    pContext->lpVtbl->Release(pContext);
+
     vkchangexpect = num_receivers;
 
     consumer->vk_image = flatSrcVkImage;
@@ -878,8 +874,7 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
 
     // Extract underlying handles safely via structural tracking offsets
     if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
-        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance,
-                                               &vkPhysDev, &vkDevice);
+        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance, &vkPhysDev, &vkDevice);
     }
     if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
         ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p",
@@ -921,6 +916,8 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
     TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
 
     pDxvkInterop->lpVtbl->Release(pDxvkInterop);
+    pContext->lpVtbl->Release(pContext);
+    pDxvkSurface->lpVtbl->Release(pDxvkSurface);
 
     ret.vk_image= flatSrcVkImage;
 
@@ -1256,9 +1253,10 @@ static void remove_receiver(struct receiver *receiver) {
         UNIX_CALL(destroy_source, receiver->info.ret_source);
 
     TRACE("Joining thread for %s\n", receiver->name);
-    if (receiver->thread)
+    if (receiver->thread){
         WaitForSingleObject(receiver->thread, INFINITE);
-
+        CloseHandle(receiver->thread);
+    }
     TRACE("Freeing receiver for %s\n", receiver->name);
     SpoutDXToCFreeReceiver(receiver->spout);
 

@@ -1039,6 +1039,9 @@ static void registry_event_global_remove(void *data, uint32_t id){
             if (consumer->is_initialized){
                 TRACE("freeing buffer of the consumer memory\n");
                 consumer_on_remove_buffer(consumer, NULL);
+            }
+            if(consumer->vk.device){
+                vkDestroyCommandPool(consumer->vk.device, consumer->vk.commandPool, NULL);
                 vkDestroyDevice(consumer->vk.device, NULL);
             }
             if(prev)
@@ -1500,11 +1503,15 @@ static void producer_reneg(void *data){
     if(context->info->type){
         vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
         vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+        close(context->info->opaque_fd);
+        context->info->opaque_fd = -1;
         close(context->info->dma_buf_fd);
         context->info->dma_buf_fd = -1;
         import_texture(context);
     }else{
-      context->vk.dximage = (VkImage)context->info->vk_image;
+        init_pwtexture(context);
+        context->vk.dximage = (VkImage)context->info->vk_image;
+        make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
     }
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
@@ -1901,6 +1908,8 @@ static NTSTATUS create_source(void *args){
                                                     PW_KEY_NODE_NICK, src_params->sender_name,
                                                     PW_KEY_MEDIA_NAME, src_params->sender_name,
                                                     NULL);
+    free(name);
+    free(desc);
 
     static const struct pw_stream_events events = {
         .version = PW_VERSION_STREAM_EVENTS,
@@ -1949,13 +1958,16 @@ static NTSTATUS create_source(void *args){
     pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->quit_event);
 
     TRACE("freeing gpu resource\n");
+    if(context->info->type){
+        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+        vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+    }
     vkDeviceWaitIdle(context->vk.device);
     vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &context->vk.cmbuf);
     vkDestroyFence(context->vk.device, context->vk.fence, NULL);
     vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
-    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
     vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
-    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+    vkDestroyCommandPool(context->vk.device, context->vk.commandPool, NULL);
     vkDestroyDevice(context->vk.device, NULL);
 
     if (context->info->dma_buf_fd >= 0) {
@@ -1974,7 +1986,6 @@ static NTSTATUS create_source(void *args){
     context->info = NULL;
 
     free(context);
-    free(desc);
     return STATUS_SUCCESS;
 
     free_stream:
