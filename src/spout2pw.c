@@ -1300,8 +1300,10 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                     receivers[i]->info.usage = newinfo.usage;
                     receivers[i]->info.bind_flags = newinfo.bind_flags;
                     receivers[i]->info.resource_size = newinfo.resource_size;
-                    if(receivers[i]->info.type)
+                    if(receivers[i]->info.type){
+                        receivers[i]->info.old_opaque_fd = receivers[i]->info.opaque_fd;
                         receivers[i]->info.opaque_fd = newinfo.opaque_fd;
+                    }
                     else
                         receivers[i]->info.vk_image = newinfo.vk_image;
                     InterlockedExchange((volatile LONG *)receivers[i]->info.changed, 1);

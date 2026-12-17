@@ -62,6 +62,7 @@ struct source_info {
     uint32_t format;
     uint32_t usage;
     uint32_t bind_flags;
+    int32_t old_opaque_fd;
     int32_t opaque_fd;
     int32_t dma_buf_fd;
     int offset;
@@ -78,15 +79,6 @@ struct source_info {
 struct receiver_check_ret {
     int changed;
     struct source_info newinfo;
-};
-
-#define FRAME_IS_NEW (1 << 0)
-
-struct lock_texture_return {
-    struct dispatch_callback_params dispatch;
-    int32_t retval;
-    uint32_t flags;
-    uint64_t frame_count;
 };
 
 struct pw_consumer_shared{
@@ -116,11 +108,6 @@ struct create_source_params {
     const char *sender_name;
     void *receiver;
     struct source_info *info;
-};
-
-struct update_source_params {
-    void *source;
-    struct source_info info;
 };
 
 struct getenv_params {

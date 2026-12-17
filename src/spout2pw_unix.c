@@ -113,13 +113,11 @@ struct producer_ctx {
 
     //DXVK does not advertise VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT on shared vulkan objects, so driver metadata is not possible to be exported to do true no-copy
     struct vkctx vk;
-    bool is_active;
     bool buffer_configured;
     bool is_streaming;
     bool is_destroying;
     bool quit;
     bool update;
-    bool dead;
 };
 typedef UINT D3DKMT_HANDLE;
 struct d3dkmt_object
@@ -1078,50 +1076,45 @@ static NTSTATUS initpw(void *args){
     return STATUS_SUCCESS;
 }
 
-struct format_alpha {
-    VkFormat format;
-    bool alpha;
-};
-
-static struct format_alpha dx_to_vkformat(uint32_t format) {
+static VkFormat dx_to_vkformat(uint32_t format) {
     TRACE("Format: %d\n", format);
     switch (format) {
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
-            return (struct format_alpha){VK_FORMAT_R32G32B32A32_SFLOAT, true};
+            return VK_FORMAT_R32G32B32A32_SFLOAT;
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
-            return (struct format_alpha){VK_FORMAT_R16G16B16A16_SFLOAT, true};
+            return VK_FORMAT_R16G16B16A16_SFLOAT;
         case DXGI_FORMAT_R16G16B16A16_UNORM:
-            return (struct format_alpha){VK_FORMAT_R16G16B16A16_UNORM, true};
+            return VK_FORMAT_R16G16B16A16_UNORM;
         case DXGI_FORMAT_R16G16B16A16_SNORM:
-            return (struct format_alpha){VK_FORMAT_R16G16B16A16_SNORM, true};
+            return VK_FORMAT_R16G16B16A16_SNORM;
         case DXGI_FORMAT_R10G10B10A2_UNORM:
-            return (struct format_alpha){VK_FORMAT_A2R10G10B10_UNORM_PACK32, true};
+            return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 
             // Note: Force SRGB, non-SRGB makes no sense.
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_SNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-            return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
+            return VK_FORMAT_R8G8B8A8_SRGB;
 
         case DXGI_FORMAT_B8G8R8A8_UNORM:
-            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
+            return VK_FORMAT_B8G8R8A8_SRGB;
         case DXGI_FORMAT_B8G8R8X8_UNORM:
-            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
+            return VK_FORMAT_B8G8R8A8_SRGB;
 
             // Legacy, see:
             // https://github.com/leadedge/Spout2/blob/2.007.017/SPOUTSDK/SpoutGL/SpoutDirectX.cpp#L580
         case 0:
             // VSeeFace uses RGBA order here? Might need to peek at DX texture
             // format...
-            return (struct format_alpha){VK_FORMAT_R8G8B8A8_SRGB, true};
+            return VK_FORMAT_R8G8B8A8_SRGB;
         case D3DFMT_A8R8G8B8:
-            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, true};
+            return VK_FORMAT_B8G8R8A8_SRGB;
         case D3DFMT_X8R8G8B8:
-            return (struct format_alpha){VK_FORMAT_B8G8R8A8_SRGB, false};
+            return VK_FORMAT_B8G8R8A8_SRGB;
 
         default:
             ERR("Unsupported DX format %d\n", format);
-            return (struct format_alpha){VK_FORMAT_UNDEFINED, false};
+            return VK_FORMAT_UNDEFINED;
     }
 }
 
@@ -1134,12 +1127,12 @@ static int init_pwtexture(struct producer_ctx *context){
         .pNext = &mod_list,
     };
 
-    struct format_alpha fmt_alpha = dx_to_vkformat(context->info->format);
+    VkFormat fmt_alpha = dx_to_vkformat(context->info->format);
 
-    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha, &fmt_props);
     mod_list.pDrmFormatModifierProperties = malloc(mod_list.drmFormatModifierCount * sizeof(VkDrmFormatModifierPropertiesEXT));
 
-    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha, &fmt_props);
     VkExternalMemoryImageCreateInfo external_info = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -1160,7 +1153,7 @@ static int init_pwtexture(struct producer_ctx *context){
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = &mod_info,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = fmt_alpha.format,
+        .format = fmt_alpha,
         .extent = { context->info->width, context->info->height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -1266,9 +1259,9 @@ static int import_texture(struct producer_ctx *context) {
     TRACE("Importing OPAQUE FD %d -> %d (%dx%d)\n", context->info->opaque_fd, fd,
           context->info->width, context->info->height);
 
-    struct format_alpha fmt_alpha = dx_to_vkformat(context->info->format);
+    VkFormat fmt_alpha = dx_to_vkformat(context->info->format);
 
-    if (fmt_alpha.format == VK_FORMAT_UNDEFINED)
+    if (fmt_alpha == VK_FORMAT_UNDEFINED)
         goto err_close;
 
     VkExternalMemoryImageCreateInfo create_info = {
@@ -1280,7 +1273,7 @@ static int import_texture(struct producer_ctx *context) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = &create_info,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = fmt_alpha.format,
+        .format = fmt_alpha,
         .extent = (VkExtent3D){context->info->width, context->info->height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -1371,10 +1364,10 @@ static int import_texture(struct producer_ctx *context) {
         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
         .pNext = &mod_list,
     };
-    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha, &fmt_props);
     mod_list.pDrmFormatModifierProperties = malloc(mod_list.drmFormatModifierCount * sizeof(VkDrmFormatModifierPropertiesEXT));
 
-    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha.format, &fmt_props);
+    vkGetPhysicalDeviceFormatProperties2(physDevice, fmt_alpha, &fmt_props);
     VkExternalMemoryImageCreateInfo external_info = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -1395,7 +1388,7 @@ static int import_texture(struct producer_ctx *context) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = &mod_info,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = fmt_alpha.format,
+        .format = fmt_alpha,
         .extent = { context->info->width, context->info->height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -1500,21 +1493,19 @@ static void producer_reneg(void *data){
     vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
     context->update = true;
     context->buffer_configured = false;
+    close(context->info->dma_buf_fd);
+    context->info->dma_buf_fd = -1;
     if(context->info->type){
         vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
         vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
-        close(context->info->opaque_fd);
-        context->info->opaque_fd = -1;
-        close(context->info->dma_buf_fd);
-        context->info->dma_buf_fd = -1;
+        close(context->info->old_opaque_fd);
+        context->info->old_opaque_fd = -1;
         import_texture(context);
     }else{
-        init_pwtexture(context);
         context->vk.dximage = (VkImage)context->info->vk_image;
+        init_pwtexture(context);
         make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
     }
-    TRACE("writing volatile memory back to 0\n");
-    __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
 
     uint8_t buffer[1024];
     struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
@@ -1526,12 +1517,14 @@ static void producer_reneg(void *data){
                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
                                            SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
                                            SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                           SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                           SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
                                            SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
                                            SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
                                            NULL);
 
+    TRACE("writing volatile memory back to 0\n");
+    __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
     pw_stream_update_params(context->stream, params, 1);
 }
 static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
@@ -1610,7 +1603,7 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                                 SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
                                                 SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
                                                 SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                                SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                                SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
                                                 SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
                                                 SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
                                                 SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
@@ -1684,6 +1677,10 @@ static void producer_on_process(void *data)
             //TODO: refresh pipewire producer buffer.
         }
     }*/
+    if(__atomic_load_n(context->info->changed, __ATOMIC_ACQUIRE)){
+        pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, true);
+        return;
+    }
 
     VkResult result = vkResetFences(context->vk.device, 1, &context->vk.fence);
     TRACE("fence got reset with result %d\n",result);
@@ -1692,8 +1689,6 @@ static void producer_on_process(void *data)
     result = vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
     TRACE("fence returned with result %d\n", result);
 
-    if(__atomic_load_n(context->info->changed, __ATOMIC_ACQUIRE))
-        pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, true);
     struct pw_buffer *pw_buffer = pw_stream_dequeue_buffer(context->stream);
     if (!pw_buffer)
         return;
@@ -1869,11 +1864,9 @@ static NTSTATUS create_source(void *args){
     context->loop = NULL;
     context->context = NULL;
     context->core = NULL;
-    context->is_active = false;
     context->buffer_configured = false;
     context->is_streaming = false;
     context->quit = false;
-    context->dead = false;
     context->vk.dximage = NULL;
     context->vk.dxmemory = NULL;
 
@@ -1933,7 +1926,7 @@ static NTSTATUS create_source(void *args){
                                                 SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
                                                 SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
                                                 SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                                SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format).format)),
+                                                SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
                                                 SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
                                                 SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
                                                 SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
@@ -2006,9 +1999,6 @@ static NTSTATUS destroy_source(void *args) {
 __attribute__((constructor)) static void initenv(){
     wine_ver = getenv("SPOUT2PW_WINE_BACKWARDS");
     driver_legacy = getenv("SPOUT2PW_LEGACY_DRIVER");
-    if(driver_legacy && (strcasecmp(driver_legacy, "1") == 0)){
-
-    }
 }
 
 static NTSTATUS _getenv(void *args) {
