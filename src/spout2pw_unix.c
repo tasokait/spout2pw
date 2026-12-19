@@ -501,7 +501,10 @@ static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destin
         .commandBufferCount = 1,
     };
     TRACE("allocating blit command buffer...\n");
-    vkAllocateCommandBuffers(vk->device, &bufallocInfo, &(vk->cmbuf));
+    if((res = vkAllocateCommandBuffers(vk->device, &bufallocInfo, &(vk->cmbuf))) != VK_SUCCESS){
+        ERR("ALLocating command buffer failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
+    }
     vk->barriers[0] = (VkImageMemoryBarrier){
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -566,11 +569,15 @@ static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destin
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
         .flags = 0,
     };
-    vkCreateFence(vk->device, &fenceInfo, NULL, &(vk->fence));
+    if((res = vkCreateFence(vk->device, &fenceInfo, NULL, &(vk->fence))) != VK_SUCCESS){
+        ERR("Creating fence failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
+    }
     vkGetDeviceQueue(vk->device, vk->queueFamilyIndex , 0, &(vk->queue));
-    res = vkBeginCommandBuffer(vk->cmbuf, &beginInfo);
-    if(res != VK_SUCCESS)
-        ERR("pipewire dx vulkan begin command buffer failed: %d\n", res);
+    if((res = vkBeginCommandBuffer(vk->cmbuf, &beginInfo)) != VK_SUCCESS){
+        ERR("pipewire vulkan begin command buffer failed: %d\n", res);
+        goto err;
+    }
     vkCmdPipelineBarrier(vk->cmbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, vk->barriers);
     if(sameformat){
         //has less blit overhead, but only works if the source and destination have the same color format
@@ -602,12 +609,16 @@ static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destin
         vkCmdBlitImage(vk->cmbuf, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1, &blit, VK_FILTER_NEAREST);
     }
     vkCmdPipelineBarrier(vk->cmbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &vk->after);
-    res = vkEndCommandBuffer(vk->cmbuf);
-    if(res != VK_SUCCESS)
-        ERR("pipewire dx vulkan end command buffer failed: %d\n", res);
+    if((res = vkEndCommandBuffer(vk->cmbuf)) != VK_SUCCESS){
+        ERR("pipewire vulkan end command buffer failed: %d\n", res);
+        goto err;
+    }
 
-    //TODO: error handle this
     return STATUS_SUCCESS;
+
+    err:
+    vkDestroyCommandPool(vk->device, vk->commandPool, NULL);
+    return STATUS_UNSUCCESSFUL;
 }
 
 static void consumer_on_process(void *userdata)
