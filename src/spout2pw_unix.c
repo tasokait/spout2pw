@@ -1525,6 +1525,7 @@ static void producer_reneg(void *data){
 
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
+    context->buffer_configured = true;
     pw_stream_update_params(context->stream, params, 1);
 }
 static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
@@ -1677,6 +1678,8 @@ static void producer_on_process(void *data)
             //TODO: refresh pipewire producer buffer.
         }
     }*/
+    if(!context->buffer_configured)
+        return;
     if(__atomic_load_n(context->info->changed, __ATOMIC_ACQUIRE)){
         pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, true);
         return;
