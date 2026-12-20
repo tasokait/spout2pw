@@ -1129,6 +1129,7 @@ static VkFormat dx_to_vkformat(uint32_t format) {
 }
 
 static int init_pwtexture(struct producer_ctx *context){
+    VkResult res;
     VkDrmFormatModifierPropertiesListEXT mod_list = {
         .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
     };
@@ -1174,7 +1175,12 @@ static int init_pwtexture(struct producer_ctx *context){
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
-    vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage);
+    if((res = vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage)) != VK_SUCCESS){
+        free(mod_list.pDrmFormatModifierProperties);
+        free(modifiers);
+        ERR("could not create image %i\n", res);
+        return -EINVAL;
+    }
 
     free(mod_list.pDrmFormatModifierProperties);
     free(modifiers);
@@ -1225,20 +1231,34 @@ static int init_pwtexture(struct producer_ctx *context){
         .allocationSize = mem_reqs2->size,
         .memoryTypeIndex = memory_type_index,
     };
-    VkResult res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory);
-    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
+    if((res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory)) != VK_SUCCESS){
+        vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+        ERR("could allcate vk memory %i\n", res);
+        return -EINVAL;
+    }
+    if((res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0)) != VK_SUCCESS){
+        ERR("could not bind vk memory %i\n", res);
+        goto err_close;
+    }
 
     VkMemoryGetFdInfoKHR fd_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
         .memory = context->vk.pwmemory,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
-    context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd);
+    if((res = context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd)) != VK_SUCCESS){
+        ERR("could not get dma buf fd %i\n", res);
+        goto err_close;
+    }
 
     VkImageDrmFormatModifierPropertiesEXT mod_props = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
     };
-    context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props);
+    if((res = context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props)) != VK_SUCCESS){
+        close(context->info->dma_buf_fd);
+        ERR("could not get texture metadata %i\n", res);
+        goto err_close;
+    }
 
     VkImageSubresource sub = {
         .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
@@ -1249,10 +1269,14 @@ static int init_pwtexture(struct producer_ctx *context){
     vkGetImageSubresourceLayout(context->vk.device, context->vk.pwimage, &sub, &layout);
     context->info->modifier = mod_props.drmFormatModifier;
     context->info->stride = layout.rowPitch;
-
     context->info->offset = layout.offset;
 
     return 0;
+
+    err_close:
+    vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
+    return -EINVAL;
 }
 
 static int import_texture(struct producer_ctx *context) {
