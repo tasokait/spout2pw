@@ -47,13 +47,6 @@
 #define D3D11_BIND_RENDER_TARGET 0x20
 #define D3D11_BIND_UNORDERED_ACCESS 0x80
 
-#define CHECK_VK_RESULT(_expr)                                                 \
-    result = _expr;                                                            \
-    if (result != VK_SUCCESS) {                                                \
-        ERR("Vulkan error on %s: %i\n", #_expr, result);                       \
-    }                                                                          \
-    if (result != VK_SUCCESS)
-
 #define ERROR_MSG(...)                                                         \
     do {                                                                       \
         snprintf(error_msg, sizeof(error_msg), __VA_ARGS__);                   \
@@ -360,7 +353,7 @@ static VkBool32 vulkan_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
 }*/
 
 static NTSTATUS create_vkdevice(struct vkctx *vk){
-    VkResult result;
+    VkResult res;
     uint32_t queueFamilyCount;
     vkGetPhysicalDeviceQueueFamilyProperties(physDevice, &queueFamilyCount, NULL);
 
@@ -393,16 +386,16 @@ static NTSTATUS create_vkdevice(struct vkctx *vk){
     };
 
     uint32_t deviceLayerCount;
-    CHECK_VK_RESULT(vkEnumerateDeviceLayerProperties(
-        physDevice, &deviceLayerCount, NULL)) {
-        return STATUS_FATAL_APP_EXIT;
+    if((res = vkEnumerateDeviceLayerProperties(physDevice, &deviceLayerCount, NULL)) != VK_SUCCESS) {
+        ERR("vulkan properties enumeration failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
     }
 
-    VkLayerProperties *layerProperties =
-        malloc(deviceLayerCount * sizeof(VkLayerProperties));
-        CHECK_VK_RESULT(vkEnumerateDeviceLayerProperties(
-        physDevice, &deviceLayerCount, layerProperties)) {
-        return STATUS_FATAL_APP_EXIT;
+    VkLayerProperties *layerProperties = malloc(deviceLayerCount * sizeof(VkLayerProperties));
+    if((res = vkEnumerateDeviceLayerProperties(physDevice, &deviceLayerCount, layerProperties)) != VK_SUCCESS) {
+        free(layerProperties);
+        ERR("vulkan device enumeration failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
     }
 
     TRACE("finding device layer\n");
@@ -425,9 +418,16 @@ static NTSTATUS create_vkdevice(struct vkctx *vk){
     }
 
     uint32_t count = 0;
-    vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, NULL);
+    if((res = vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, NULL)) != VK_SUCCESS) {
+        ERR("vulkan first extension enumeration failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
+    }
     VkExtensionProperties *ext_props = malloc(sizeof(VkExtensionProperties) * count);
-    vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, ext_props);
+    if((res = vkEnumerateDeviceExtensionProperties(physDevice, NULL, &count, ext_props)) != VK_SUCCESS) {
+        free(ext_props);
+        ERR("vulkan second extension enumeration failed %i\n", res);
+        return STATUS_UNSUCCESSFUL;
+    }
 
     for (int i = 0; i < ARRAY_SIZE(deviceExtensionNames); i++) {
         bool found = false;
@@ -446,12 +446,11 @@ static NTSTATUS create_vkdevice(struct vkctx *vk){
     }
     free(ext_props);
 
-    CHECK_VK_RESULT(
-        vkCreateDevice(physDevice, &createInfo, NULL, &vk->device)) {
-        ERR("could not create vkdevice\n");
-        return STATUS_FATAL_APP_EXIT;
+    if((res = vkCreateDevice(physDevice, &createInfo, NULL, &vk->device)) != VK_SUCCESS) {
+        ERR("could not create vkdevice %i\n", res);
+        return STATUS_UNSUCCESSFUL;
     }
-    TRACE("created the device\n");
+
     vk->vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(vk->device, "vkGetImageMemoryRequirements2");
 
     if (!vk->vkGetImageMemoryRequirements2KHR)
@@ -469,12 +468,12 @@ static NTSTATUS create_vkdevice(struct vkctx *vk){
         createInfo.queueFamilyIndex = vk->queueFamilyIndex;
         createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
-        CHECK_VK_RESULT(
-            vkCreateCommandPool(vk->device, &createInfo, NULL, &vk->commandPool)) {
+        if((res = vkCreateCommandPool(vk->device, &createInfo, NULL, &vk->commandPool)) != VK_SUCCESS) {
+            ERR("could not create command pool %i\n", res);
+            vkDestroyDevice(vk->device,NULL);
             return STATUS_FATAL_APP_EXIT;
         }
     }
-    TRACE("made the command pool\n");
     {
         VkPhysicalDeviceMemoryProperties memoryProperties;
 
@@ -1257,7 +1256,7 @@ static int init_pwtexture(struct producer_ctx *context){
 }
 
 static int import_texture(struct producer_ctx *context) {
-    VkResult result;
+    VkResult res;
     int fd = -1;
 
     if (context->info->opaque_fd < 0)
@@ -1272,8 +1271,10 @@ static int import_texture(struct producer_ctx *context) {
 
     VkFormat fmt_alpha = dx_to_vkformat(context->info->format);
 
-    if (fmt_alpha == VK_FORMAT_UNDEFINED)
-        goto err_close;
+    if (fmt_alpha == VK_FORMAT_UNDEFINED){
+        ERR("Unknow vulkan format\n");
+        return -EINVAL;
+    }
 
     VkExternalMemoryImageCreateInfo create_info = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -1309,8 +1310,10 @@ static int import_texture(struct producer_ctx *context) {
     if (context->info->bind_flags & D3D11_BIND_UNORDERED_ACCESS)
         info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 
-    CHECK_VK_RESULT(vkCreateImage(context->vk.device, &info, NULL, &context->vk.dximage)) {
-        goto err_close;
+    if((res = vkCreateImage(context->vk.device, &info, NULL, &context->vk.dximage)) != VK_SUCCESS) {
+        close(fd);
+        ERR("could not import the vulkan image %i\n",res);
+        return -EINVAL;
     }
 
     VkImageMemoryRequirementsInfo2 mem_reqs_info = {
@@ -1329,12 +1332,13 @@ static int import_texture(struct producer_ctx *context) {
         memory_type_bits &= context->vk.preferredMemoryTypeBits;
 
     TRACE("Memory type bits: required=0x%x, preferred=0x%x, choices=0x%x\n",
-          mem_reqs.memoryRequirements.memoryTypeBits, context->vk.preferredMemoryTypeBits,
-          memory_type_bits);
+          mem_reqs.memoryRequirements.memoryTypeBits, context->vk.preferredMemoryTypeBits, memory_type_bits);
 
     if (!memory_type_bits) {
+        close(fd);
+        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
         ERR("No valid memory type\n");
-        goto err_close;
+        return -EINVAL;
     }
 
     VkImportMemoryFdInfoKHR memory_fd_info = {
@@ -1357,13 +1361,16 @@ static int import_texture(struct producer_ctx *context) {
         allocate_info.allocationSize = context->info->resource_size;
     }
 
-    CHECK_VK_RESULT(
-        vkAllocateMemory(context->vk.device, &allocate_info, NULL, &context->vk.dxmemory)) {
-        goto err_close;
+    if((res = vkAllocateMemory(context->vk.device, &allocate_info, NULL, &context->vk.dxmemory)) != VK_SUCCESS) {
+        close(fd);
+        vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+        ERR("could not import vulkan memory %i\n", res);
+        return -EINVAL;
     }
 
-    CHECK_VK_RESULT(vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0)) {
-        return -EINVAL;
+    if((res = vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0)) != VK_SUCCESS) {
+        ERR("could not bind imported vulkan memory %i\n",res);
+        goto err_close;
     }
 
     TRACE("Texture import OK\n");
@@ -1410,7 +1417,12 @@ static int import_texture(struct producer_ctx *context) {
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
-    vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage);
+    if ((res = vkCreateImage(context->vk.device, &image_info, NULL, &context->vk.pwimage)) != VK_SUCCESS){
+        free(mod_list.pDrmFormatModifierProperties);
+        free(modifiers);
+        ERR("could not create vulkan image %i\n",res);
+        goto err_close;
+    }
 
     free(mod_list.pDrmFormatModifierProperties);
     free(modifiers);
@@ -1452,20 +1464,34 @@ static int import_texture(struct producer_ctx *context) {
         .allocationSize = mem_reqs2->size,
         .memoryTypeIndex = memory_type_index,
     };
-    VkResult res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory);
-    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
+    if((res = vkAllocateMemory(context->vk.device, &alloc_info, NULL, &context->vk.pwmemory)) != VK_SUCCESS){
+        vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+        ERR("could not allocate vulkan memory %i\n",res);
+        goto err_close;
+    }
+    if((res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0)) != VK_SUCCESS){
+        ERR("could not bind allocated vulkan memory %i\n", res);
+        goto err_pw_close;
+    }
 
     VkMemoryGetFdInfoKHR fd_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
         .memory = context->vk.pwmemory,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
-    context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd);
+    if((res = context->vk.vkGetMemoryFdKHR(context->vk.device, &fd_info, &context->info->dma_buf_fd)) != VK_SUCCESS){
+        ERR("could not create dma buf fd %i\n", res);
+        goto err_pw_close;
+    }
 
     VkImageDrmFormatModifierPropertiesEXT mod_props = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
     };
-    context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props);
+    if((res = context->vk.vkGetImageDrmFormatModifierPropertiesEXT(context->vk.device, context->vk.pwimage, &mod_props)) != VK_SUCCESS){
+        close(context->info->dma_buf_fd);
+        ERR("could not get textures metadata %i\n", res);
+        goto err_pw_close;
+    }
 
     VkImageSubresource sub = {
         .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
@@ -1476,21 +1502,28 @@ static int import_texture(struct producer_ctx *context) {
     vkGetImageSubresourceLayout(context->vk.device, context->vk.pwimage, &sub, &layout);
     context->info->modifier = mod_props.drmFormatModifier;
     context->info->stride = layout.rowPitch;
-
     context->info->offset = layout.offset;
 
     make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
 
-    res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
-    vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
-
+    if ((res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence)) != VK_SUCCESS){
+        close(context->info->dma_buf_fd);
+        ERR("could not submit vulkan queue %i\n",res);
+        goto err_pw_close;
+    }
+    if((res = vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX)) != VK_SUCCESS){
+        close(context->info->dma_buf_fd);
+        ERR("vulkan fence have failed %i\n",res);
+        goto err_pw_close;
+    }
     return 0;
 
+    err_pw_close:
+    vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
     err_close:
-    if (fd != -1)
-        close(fd);
-    if(context->info->dma_buf_fd != -1)
-        close(context->info->dma_buf_fd);
+    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
     return -EINVAL;
 }
 static void producer_reneg(void *data){
