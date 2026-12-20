@@ -47,23 +47,6 @@
 #define D3D11_BIND_RENDER_TARGET 0x20
 #define D3D11_BIND_UNORDERED_ACCESS 0x80
 
-#define ERROR_MSG(...)                                                         \
-    do {                                                                       \
-        snprintf(error_msg, sizeof(error_msg), __VA_ARGS__);                   \
-        error_msg[sizeof(error_msg) - 1] = 0;                                  \
-        ERR("Error: %s\n", error_msg);                                         \
-        params->error_msg = error_msg;                                         \
-    } while (0)
-
-#define CHECK_VK_STARTUP(_expr)                                                \
-    result = _expr;                                                            \
-    if (result != VK_SUCCESS) {                                                \
-        ERROR_MSG("Vulkan error on %s: %i", #_expr, result);                   \
-    }                                                                          \
-    if (result != VK_SUCCESS)
-
-#define GET_EXTENSION_FUNCTION(_id)                                            \
-    ((PFN_##_id)(vkGetInstanceProcAddr(instance, #_id)))
 static struct startup_params startup_params = {0};
 char *wine_ver;
 char *driver_legacy;
@@ -1769,38 +1752,36 @@ static void producer_on_process(void *data)
 
 static NTSTATUS startup(void *args) {
     struct startup_params *params = args;
-
     startup_params = *params;
+    VkResult res;
+    VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = appName,
+        .applicationVersion = VK_MAKE_VERSION(0, 1, 0),
+        .pEngineName = appName,
+        .engineVersion = VK_MAKE_VERSION(0, 1, 0),
+        .apiVersion = API_VERSION,
+    };
 
-    VkResult result;
-
-    pw_init(NULL, NULL);
-    VkApplicationInfo appInfo = {0};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = appName;
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.pEngineName = appName;
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.apiVersion = API_VERSION;
-
-    VkInstanceCreateInfo createInfo = {0};
-    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    createInfo.pApplicationInfo = &appInfo;
-    createInfo.enabledExtensionCount = ARRAY_SIZE(instanceExtensionNames);
-    createInfo.ppEnabledExtensionNames = instanceExtensionNames;
+    VkInstanceCreateInfo createInfo = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+        .enabledExtensionCount = ARRAY_SIZE(instanceExtensionNames),
+        .ppEnabledExtensionNames = instanceExtensionNames,
+    };
 
     size_t foundLayers = 0;
     uint32_t deviceLayerCount;
 
-    CHECK_VK_STARTUP(
-        vkEnumerateInstanceLayerProperties(&deviceLayerCount, NULL)) {
+    if((res = vkEnumerateInstanceLayerProperties(&deviceLayerCount, NULL)) != VK_SUCCESS) {
+        ERR("first instance enumeration failed %i\n", res);
         return STATUS_FATAL_APP_EXIT;
     }
 
-    VkLayerProperties *layerProperties =
-        malloc(deviceLayerCount * sizeof(VkLayerProperties));
-    CHECK_VK_STARTUP(vkEnumerateInstanceLayerProperties(&deviceLayerCount,
-                                                        layerProperties)) {
+    VkLayerProperties *layerProperties = malloc(deviceLayerCount * sizeof(VkLayerProperties));
+    if((res = vkEnumerateInstanceLayerProperties(&deviceLayerCount, layerProperties)) != VK_SUCCESS) {
+        free(layerProperties);
+        ERR("second instance enumeration failed %i\n", res);
         return STATUS_FATAL_APP_EXIT;
     }
 
@@ -1814,18 +1795,17 @@ static NTSTATUS startup(void *args) {
 
     free(layerProperties);
 
-    if (getflag("SPOUT2PW_VALIDATION")) {
-        if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
-            createInfo.enabledLayerCount =
-                sizeof(layerNames) / sizeof(const char *);
-            createInfo.ppEnabledLayerNames = layerNames;
-        }
-    }
     uint32_t count = 0;
-    vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
-    VkExtensionProperties *ext_props =
-            malloc(sizeof(VkExtensionProperties) * count);
-    vkEnumerateInstanceExtensionProperties(NULL, &count, ext_props);
+    if((res = vkEnumerateInstanceExtensionProperties(NULL, &count, NULL)) != VK_SUCCESS) {
+        ERR("first extension enumeration failed %i\n", res);
+        return STATUS_FATAL_APP_EXIT;
+    }
+    VkExtensionProperties *ext_props = malloc(sizeof(VkExtensionProperties) * count);
+    if((res = vkEnumerateInstanceExtensionProperties(NULL, &count, ext_props)) != VK_SUCCESS) {
+        free(ext_props);
+        ERR("second extension enumeration failed %i\n", res);
+        return STATUS_FATAL_APP_EXIT;
+    }
 
     for (int i = 0; i < ARRAY_SIZE(instanceExtensionNames); i++) {
         bool found = false;
@@ -1836,53 +1816,56 @@ static NTSTATUS startup(void *args) {
             }
         }
         if (!found) {
-            ERROR_MSG("Missing Vulkan instance extension: %s",instanceExtensionNames[i]);
             free(ext_props);
-
+            ERR("Missing Vulkan instance extension: %s",instanceExtensionNames[i]);
             return STATUS_NOT_SUPPORTED;
         }
     }
 
     free(ext_props);
 
-    CHECK_VK_STARTUP(vkCreateInstance(&createInfo, NULL, &instance)) {
+    if((res = vkCreateInstance(&createInfo, NULL, &instance)) != VK_SUCCESS) {
         return STATUS_FATAL_APP_EXIT;
     }
 
-    {
-        VkDebugUtilsMessengerCreateInfoEXT createInfo = {0};
-        createInfo.sType =
-            VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-        createInfo.messageSeverity =
-            VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+    if(getflag("SPOUT2PW_VALIDATION")) {
+        if (foundLayers >= sizeof(layerNames) / sizeof(const char *)) {
+            createInfo.enabledLayerCount = sizeof(layerNames) / sizeof(const char *);
+            createInfo.ppEnabledLayerNames = layerNames;
+        }
+        VkDebugUtilsMessengerCreateInfoEXT debug_createInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+            .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-        createInfo.messageType =
-            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-        createInfo.pfnUserCallback = vulkan_message;
-
-        CHECK_VK_STARTUP(GET_EXTENSION_FUNCTION(vkCreateDebugUtilsMessengerEXT)(
-            instance, &createInfo, NULL, &debugMessenger)) {
-            return STATUS_FATAL_APP_EXIT;
+            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+            .pfnUserCallback = vulkan_message,
+        };
+        if((res = ((PFN_vkCreateDebugUtilsMessengerEXT)(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT")))(instance, &debug_createInfo, NULL, &debugMessenger)) != VK_SUCCESS){
+            ERR("creation of vulkan debug messenger failed %i\n", res);
         }
     }
 
     uint32_t physDeviceCount;
-    vkEnumeratePhysicalDevices(instance, &physDeviceCount, NULL);
+    if((res = vkEnumeratePhysicalDevices(instance, &physDeviceCount, NULL)) != VK_SUCCESS) {
+        ERR("first physical enumeration failed %i\n", res);
+        return STATUS_FATAL_APP_EXIT;
+    }
 
     VkPhysicalDevice physDevices[physDeviceCount];
-    vkEnumeratePhysicalDevices(instance, &physDeviceCount, physDevices);
+    if((res = vkEnumeratePhysicalDevices(instance, &physDeviceCount, physDevices)) != VK_SUCCESS) {
+        ERR("second physical enumeration failed %i\n", res);
+        return STATUS_FATAL_APP_EXIT;
+    }
 
     uint32_t bestScore = 0;
 
     for (uint32_t i = 0; i < physDeviceCount; i++) {
         VkPhysicalDevice device = physDevices[i];
-
         VkPhysicalDeviceProperties properties;
         vkGetPhysicalDeviceProperties(device, &properties);
-
         uint32_t score;
 
         switch (properties.deviceType) {
@@ -1910,7 +1893,7 @@ static NTSTATUS startup(void *args) {
             bestScore = score;
         }
     }
-
+    pw_init(NULL, NULL);
     return STATUS_SUCCESS;
 }
 
