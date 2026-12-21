@@ -45,9 +45,11 @@ struct receiver_params {
     void *receiver;
 };
 
-#define RECEIVER_DISCONNECTED (1 << 0)
-#define RECEIVER_TEXTURE_UPDATED (1 << 1)
-#define RECEIVER_TEXTURE_INVALID (1 << 2)
+typedef enum {
+    DISCONNECTED = 1 << 0,
+    TEXTURE_UPDATED = 1 << 1,
+    TEXTURE_INVALID = 1 << 2
+} texcheck;
 
 WINE_DEFAULT_DEBUG_CHANNEL(spout2pw);
 

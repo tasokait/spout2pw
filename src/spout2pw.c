@@ -295,14 +295,16 @@ static int d3dkmt_open_reqid(void) {
     static int cached = -1;
     struct reqid_params params = {0};
 
-    if (cached >= 0) return cached;
+    if (cached >= 0)
+        return cached;
     cached = UNIX_CALL(get_d3dkmt_reqid, &params) == STATUS_SUCCESS ? (int)params.req : 0;
     if (cached && cached != REQ_d3dkmt_object_open)
-        WARN("d3dkmt_object_open is request %d here, not the built-in %d\n",
-             cached, REQ_d3dkmt_object_open);
+        WARN("d3dkmt_object_open is request %d here, not the built-in %d\n", cached, REQ_d3dkmt_object_open);
     return cached;
 }
 
+//TODO: the following 2 functions have the same logic but with 1 function call and 1 argument differece, it doesn't hurt anything except more RAM and storage usage of the whole .exe file, optimize them into 1 function with almost the same CPU clock usage
+//TODO: probably need to add error tags to these helper functions, so on the functions that uses them, there would be ability to error check properly
 static int d3dkmt_fd_wine_ABI_Receiver(SPOUTDXTOC_RECEIVER *spout, uintptr_t kmt_handle){
     /*this is for wine ABI communication which is in official wine 12.0 and higher(possible lower valve wine builds)
     The ABI works by opening global handle using official d3dkmt ABI and then giving the local handle to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_FD_DESC_WINE to get metadata of the texture as pPrivateDriverData and then giving the same metadata to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_UNIX_FD_WINE to get the actual fd as pPrivateDriverData
@@ -491,6 +493,76 @@ exit:
     return fd;
 }
 
+static NTSTATUS dxinterop(ID3D11Texture2D *sharedTexture, ID3D11Device *pDevice, uint64_t *texture){
+    NTSTATUS status = STATUS_SUCCESS;
+    ID3D11DeviceContext *pContext = NULL;
+    IDXGIVkInteropDevice *pDxvkInterop = NULL;
+    VkInstance vkInstance = NULL;
+    VkPhysicalDevice vkPhysDev = NULL;
+    VkDevice vkDevice = NULL;
+    IDXGIDevice *pDxgiDevice = NULL;
+    IDXGIVkInteropSurface *pDxvkSurface = NULL;
+    uint64_t flatSrcVkImage = 0;
+    DXVK_Image_Layout_Private dxvkImageLayout = {0};
+
+    pDevice->lpVtbl->GetImmediateContext(pDevice, &pContext);
+    pDevice->lpVtbl->QueryInterface(pDevice, &IID_IDXGIDevice_C, (void **)&pDxgiDevice);
+
+    HRESULT hr = pDxgiDevice->lpVtbl->QueryInterface(pDxgiDevice, &IID_IDXGIVkInteropDevice_C, (void **)&pDxvkInterop);
+    pDxgiDevice->lpVtbl->Release(pDxgiDevice);
+    if (FAILED(hr)) {
+        status = STATUS_INVALID_PARAMETER;
+        ERR("Failed to fetch DXVK Device Interop! Check overrides.\n");
+        goto close;
+    }
+    TRACE("Looks like we got the VK Device Interop!\n");
+
+    // Extract underlying handles safely via structural tracking offsets
+    pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance, &vkPhysDev, &vkDevice);
+    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p", vkInstance, vkPhysDev, vkDevice);
+        goto close;
+    }
+
+    D3D11_TEXTURE2D_DESC pDesc;
+    sharedTexture->lpVtbl->GetDesc(sharedTexture, &pDesc);
+    TRACE("bind desc: %dx\n", pDesc.BindFlags);
+
+    // =========================================================================
+    // Route through IDXGIResource first to securely fetch Interop
+    // Surface
+    // =========================================================================
+    hr = sharedTexture->lpVtbl->QueryInterface(sharedTexture, &IID_IDXGIVkInteropSurface_C, (void **)&pDxvkSurface);
+    if (FAILED(hr)) {
+        status = STATUS_INVALID_PARAMETER;
+        ERR("Fatal Error: D3D11 Texture directly rejected IDXGIVkInteropSurface mapping.\n");
+        goto close;
+    }
+
+    // =========================================================================
+    // Safe Extraction via Official DXVK Vtable Method
+    // =========================================================================
+
+    // Pass a pointer to our flat integer variable to receive the real handle
+    pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
+
+    TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
+
+    vkchangexpect = num_receivers;
+
+    *texture = flatSrcVkImage;
+
+    close:
+    if(pDxvkInterop)
+        pDxvkInterop->lpVtbl->Release(pDxvkInterop);
+    if(pDxvkSurface)
+        pDxvkSurface->lpVtbl->Release(pDxvkSurface);
+    if(pContext)
+        pContext->lpVtbl->Release(pContext);
+    return status;
+}
+
 static int kmtovk(uintptr_t kmt_handle){
     NTSTATUS status;
     int fd = -1;
@@ -532,9 +604,8 @@ static HANDLE open_shared_resource(uintptr_t kmt_handle) {
         return INVALID_HANDLE_VALUE;
     }
     inbuff.kmt_handle = wine_server_obj_handle((HANDLE)kmt_handle);
-    BOOL success = DeviceIoControl(shared_resource,IOCTL_SHARED_GPU_RESOURCE_OPEN,&inbuff, sizeof(inbuff),NULL, 0,NULL,NULL);
 
-    if (!success) {
+    if (!DeviceIoControl(shared_resource,IOCTL_SHARED_GPU_RESOURCE_OPEN,&inbuff, sizeof(inbuff),NULL, 0,NULL,NULL)) {
         ERR("DeviceIoControl(IOCTL_SHARED_GPU_RESOURCE_OPEN) failed (error %lu)\n", GetLastError());
         ERR("kmt_handle raw value: 0x%x\n", kmt_handle);
         ERR("inbuff.kmt_handle: 0x%x\n", inbuff.kmt_handle);
@@ -548,20 +619,17 @@ static HANDLE open_shared_resource(uintptr_t kmt_handle) {
 
 static NTSTATUS get_shared_metadata(HANDLE handle, void *buf, uint32_t buf_size, uint32_t *metadata_size) {
     DWORD ret_size;
-    bool ret = DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_GET_METADATA, NULL, 0, buf, buf_size, &ret_size, NULL);
-    if(!ret){
+    if(!DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_GET_METADATA, NULL, 0, buf, buf_size, &ret_size, NULL)){
         DWORD err = GetLastError();
         ERR("Failed to get shared metadata, error %lu\n", err);
         return err;
-    }else if (metadata_size){
-        *metadata_size = ret_size;
     }
-    return ret;
+    *metadata_size = ret_size;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS get_shared_info(HANDLE handle, struct shared_resource_info *info) {
-    BOOL success = DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_GET_INFO, NULL, 0, info, sizeof(*info), NULL, NULL);
-    if (!success) {
+    if (!DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_GET_INFO, NULL, 0, info, sizeof(*info), NULL, NULL)) {
         DWORD err = GetLastError();
         ERR("Failed to get shared info, error %lu\n", err);
         return err;
@@ -569,6 +637,8 @@ static NTSTATUS get_shared_info(HANDLE handle, struct shared_resource_info *info
     return STATUS_SUCCESS;
 }
 
+//TODO: instead of pausing and resuming the main thread, make it mutex based so threads wait for each other, that would bring down total CPU clock usage with less latency.
+//TODO: error handle these sender functions
 static NTSTATUS WINAPI kmt_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
@@ -619,6 +689,7 @@ static NTSTATUS WINAPI vk_create_spout_sender(void *args, ULONG size){
 static NTSTATUS WINAPI interop_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
+    NTSTATUS status = STATUS_SUCCESS;
     //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
     if(sendernames_thread_handle)
         SuspendThread(sendernames_thread_handle);
@@ -639,85 +710,20 @@ static NTSTATUS WINAPI interop_create_spout_sender(void *args, ULONG size){
     if (SpoutDXToCGetSenderTexture(consumer->spout_sender, (LONG_PTR **)&sharedTexture)) {
         TRACE("Got texture: %lx\n", PtrToUlong(sharedTexture));
     } else {
-        WARN("Failed to get texture\n");
+        ERR("Failed to get texture\n");
+        //TODO: do a texture clean up
+        return STATUS_PIPE_DISCONNECTED;
     }
-
-    D3D11_TEXTURE2D_DESC pDesc;
-    sharedTexture->lpVtbl->GetDesc(sharedTexture, &pDesc);
-    TRACE("bind desc: %dx\n", pDesc.BindFlags);
 
     ID3D11Device *pDevice = NULL;
-    ID3D11DeviceContext *pContext = NULL;
-    IDXGIVkInteropDevice *pDxvkInterop = NULL;
-    VkInstance vkInstance = NULL;
-    VkPhysicalDevice vkPhysDev = NULL;
-    VkDevice vkDevice = NULL;
 
-    if (pDevice == NULL) {
-        if (!SpoutDXToCGetSenderDXDevice(consumer->spout_sender, &pDevice)) {
-            ERR("[-] Error: Failed to fetch DXVK Device from Spout!\n");
-            //return false;
-        }
+    if (!SpoutDXToCGetSenderDXDevice(consumer->spout_sender, &pDevice)) {
+        ERR("Failed to fetch DXVK Device from Spout!\n");
+        return STATUS_INVALID_PARAMETER;
     }
-    if (pContext == NULL) {
-        pDevice->lpVtbl->GetImmediateContext(pDevice, &pContext);
-    }
-    if (pDxvkInterop == NULL) {
-        IDXGIDevice *pDxgiDevice = NULL;
-        pDevice->lpVtbl->QueryInterface(pDevice, &IID_IDXGIDevice_C,
-                                        (void **)&pDxgiDevice);
-
-        HRESULT hr = pDxgiDevice->lpVtbl->QueryInterface(pDxgiDevice, &IID_IDXGIVkInteropDevice_C, (void **)&pDxvkInterop);
-        pDxgiDevice->lpVtbl->Release(pDxgiDevice);
-        if (FAILED(hr)) {
-            ERR("[-] Error: Failed to fetch DXVK Device Interop! Check overrides.\n");
-            //return false;
-        }
-    }
-    TRACE("Looks like we got the VK Device Interop!\n");
-
-    // Extract underlying handles safely via structural tracking offsets
-    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
-        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance, &vkPhysDev, &vkDevice);
-    }
-    TRACE("pe dev=%p first qword=%#llx\n", vkDevice, *(unsigned long long *)vkDevice);
-    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
-        ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p",vkInstance, vkPhysDev, vkDevice);
-        //return false;
-    }
-    //return true;
-
-    // =========================================================================
-    // Route through IDXGIResource first to securely fetch Interop
-    // Surface
-    // =========================================================================
-    IDXGIVkInteropSurface *pDxvkSurface = NULL;
-    HRESULT hr = sharedTexture->lpVtbl->QueryInterface(sharedTexture, &IID_IDXGIVkInteropSurface_C, (void **)&pDxvkSurface);
-    if (FAILED(hr)) {
-        ERR("Fatal Error: D3D11 Texture directly rejected IDXGIVkInteropSurface mapping.\n");
-        return 0;
-    }
-
-    // =========================================================================
-    // Safe Extraction via Official DXVK Vtable Method
-    // =========================================================================
-    uint64_t flatSrcVkImage = 0;
-    DXVK_Image_Layout_Private dxvkImageLayout = {0};
-
-    // Pass a pointer to our flat integer variable to receive the real handle
-    pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
-
-    TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
-
-    pDxvkInterop->lpVtbl->Release(pDxvkInterop);
-    pDxvkSurface->lpVtbl->Release(pDxvkSurface);
-    pContext->lpVtbl->Release(pContext);
-
-    vkchangexpect = num_receivers;
-
-    consumer->vk_image = flatSrcVkImage;
     consumer->type = 0;
-    return STATUS_SUCCESS;
+    status = dxinterop(sharedTexture, pDevice, &(consumer->vk_image));
+    return status;
 }
 static NTSTATUS WINAPI ABI_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
@@ -775,31 +781,32 @@ static DWORD WINAPI receiver_thread(void *arg) {
     };
 
     TRACE("Receiver thread starting for %s, Creating source\n", receiver->name);
-    NTSTATUS ret = UNIX_CALL(create_source, &params);
-    //TODO: error handle this
-
+    if(UNIX_CALL(create_source, &params) != STATUS_SUCCESS){
+        InterlockedExchange((volatile LONG *)receiver->info.ready, -1);
+        ERR("could not create the receiver's pipewire producer\n");
+        return STATUS_UNSUCCESSFUL;
+    }
     return STATUS_SUCCESS;
 }
-
 static struct source_info get_receiver_info_interop (struct receiver *receiver){
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
-    struct source_info ret = {.opaque_fd = -1};
+    struct source_info ret = {.opaque_fd = -1, .type = 0};
     D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
-    TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
+    /*TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
 
     if (!SpoutDXToCIsConnected(spout)) {
         ret.flags = RECEIVER_DISCONNECTED;
         TRACE("-> Not connected\n");
         return ret;
-    }
+    }*/ // -> TODO: put a similare block on the main thread check loop, so when the change flag is set, we are sure that the connection is correct, that would probably mitigate DXVK falling behind on sender re-creation
 
     TRACE("getting spout info\n");
     bool spoutinfo;
 
     if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info, &vkchangexpect))) {
-        ret.flags = RECEIVER_DISCONNECTED;
+        ret.flags = DISCONNECTED;
         TRACE("-> Failed to get sender info (disconnected?)\n");
         return ret;
     }
@@ -813,6 +820,7 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
 
     TRACE("getting spout metadata\n");
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
+        ret.flags = TEXTURE_INVALID;
         WARN("couldn't get metadata\n");
         return ret;
     }
@@ -840,96 +848,23 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
     if (SpoutDXToCGetReceiverTexture(spout, (LONG_PTR **)&sharedTexture)) {
         TRACE("Got texture: %lx\n", PtrToUlong(sharedTexture));
     } else {
-        WARN("Failed to get texture\n");
+        ret.flags = TEXTURE_INVALID;
+        ERR("Failed to get texture\n");
+        return ret;
     }
 
     ID3D11Device *pDevice = NULL;
-    ID3D11DeviceContext *pContext = NULL;
-    IDXGIVkInteropDevice *pDxvkInterop = NULL;
-    VkInstance vkInstance = NULL;
-    VkPhysicalDevice vkPhysDev = NULL;
-    VkDevice vkDevice = NULL;
-
-    if (pDevice == NULL) {
-        if (!SpoutDXToCGetReceiverDXDevice(spout, &pDevice)) {
-            ERR("[-] Error: Failed to fetch DXVK Device from Spout!\n");
-            //return false;
-        }
-    }
-    if (pContext == NULL) {
-        pDevice->lpVtbl->GetImmediateContext(pDevice, &pContext);
-    }
-    if (pDxvkInterop == NULL) {
-        IDXGIDevice *pDxgiDevice = NULL;
-        pDevice->lpVtbl->QueryInterface(pDevice, &IID_IDXGIDevice_C, (void **)&pDxgiDevice);
-
-        HRESULT hr = pDxgiDevice->lpVtbl->QueryInterface(pDxgiDevice, &IID_IDXGIVkInteropDevice_C, (void **)&pDxvkInterop);
-        pDxgiDevice->lpVtbl->Release(pDxgiDevice);
-        if (FAILED(hr)) {
-            ERR("[-] Error: Failed to fetch DXVK Device Interop! Check overrides.\n");
-            //return false;
-        }
-    }
-    TRACE("Looks like we got the VK Device Interop!\n");
-
-    // Extract underlying handles safely via structural tracking offsets
-    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
-        pDxvkInterop->lpVtbl->GetVulkanHandles(pDxvkInterop, &vkInstance, &vkPhysDev, &vkDevice);
-    }
-    if (vkInstance == NULL || vkPhysDev == NULL || vkDevice == NULL) {
-        ERR("Failed to get Vulkan handles! Instance: %p, Phys Device: %p, Device: %p",
-        vkInstance, vkPhysDev, vkDevice);
-        //return false;
-    }
-    //return true;
-
-    D3D11_TEXTURE2D_DESC pDesc;
-    sharedTexture->lpVtbl->GetDesc(sharedTexture, &pDesc);
-    TRACE("bind desc: %dx\n", pDesc.BindFlags);
-
-    ret.bind_flags = pDesc.BindFlags;
-    ret.width = pDesc.Width;
-    ret.height = pDesc.Height;
-    ret.usage = pDesc.Usage;
-    ret.format = pDesc.Format;
-
-    // =========================================================================
-    // Route through IDXGIResource first to securely fetch Interop
-    // Surface
-    // =========================================================================
-    IDXGIVkInteropSurface *pDxvkSurface = NULL;
-    HRESULT hr = sharedTexture->lpVtbl->QueryInterface(sharedTexture, &IID_IDXGIVkInteropSurface_C, (void **)&pDxvkSurface);
-    if (FAILED(hr)) {
-        ERR("Fatal Error: D3D11 Texture directly rejected IDXGIVkInteropSurface mapping.\n");
-        //return 0;
+    if (!SpoutDXToCGetReceiverDXDevice(spout, &pDevice)) {
+        ret.flags = DISCONNECTED;
+        ERR("Failed to fetch DXVK Device from Spout!\n");
+        return ret;
     }
 
-    // =========================================================================
-    // Safe Extraction via Official DXVK Vtable Method
-    // =========================================================================
-    uint64_t flatSrcVkImage = 0;
-    DXVK_Image_Layout_Private dxvkImageLayout = {0};
-
-    // Pass a pointer to our flat integer variable to receive the real handle
-    pDxvkSurface->lpVtbl->GetVkImage(pDxvkSurface, &flatSrcVkImage, &dxvkImageLayout, NULL);
-
-    TRACE("DXVK Handles Resolved. Instance: %p, Device: %p, VkImage: 0x%llX, Layout Tiling Type: %u\n", vkInstance, vkDevice, (unsigned long long)flatSrcVkImage,dxvkImageLayout.layoutType);
-
-    pDxvkInterop->lpVtbl->Release(pDxvkInterop);
-    pContext->lpVtbl->Release(pContext);
-    pDxvkSurface->lpVtbl->Release(pDxvkSurface);
-
-    ret.vk_image= flatSrcVkImage;
-
-    if(!ret.vk_image){
-        ERR("Could not extract vk-image\n");
+    if(dxinterop(sharedTexture, pDevice, &(ret.vk_image)) != STATUS_SUCCESS){
+        ret.flags = TEXTURE_INVALID;
+        return ret;
     }
-
-    ret.type = 0;
-
-    vkchangexpect = num_receivers;
-    ret.flags |= RECEIVER_TEXTURE_UPDATED;
-
+    ret.flags = TEXTURE_UPDATED;
     return ret;
 }
 
@@ -937,7 +872,7 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
 static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
-    struct source_info ret = {.opaque_fd = -1};
+    struct source_info ret = {.opaque_fd = -1, .type = 1};
 
     int fd;
     NTSTATUS status;
@@ -947,16 +882,9 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     struct DxvkSharedTextureMetadata metadata;
     struct shared_resource_info shared_resource_info;
 
-    TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
-
-    if (!SpoutDXToCIsConnected(spout)) {
-        ret.flags = RECEIVER_DISCONNECTED;
-        TRACE("-> Not connected\n");
-        return ret;
-    }
     bool spoutinfo;
     if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info,&vkchangexpect))) {
-        ret.flags = RECEIVER_DISCONNECTED;
+        ret.flags = DISCONNECTED;
         TRACE("-> Failed to get sender info (disconnected?)\n");
         return ret;
     }
@@ -969,13 +897,14 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     ret.fps = info.fps;
 
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
+        ret.flags = TEXTURE_INVALID;
         WARN("couldn't get metadata\n");
         return ret;
     }
 
     HANDLE memhandle = open_shared_resource(info.shareHandle);
     if (memhandle == INVALID_HANDLE_VALUE) {
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         WARN("Share handle open failed\n");
         return ret;
     }
@@ -987,7 +916,7 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
     TRACE("Update DX Texture\n");
     if (!SpoutDXToCUpdateDXTexture(spout, &info)) {
         WARN("Failed to update DX texture\n");
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         NtClose(memhandle);
         return ret;
     }
@@ -1037,7 +966,7 @@ no_metadata:
 
 no_resource_size:
     if (!DeviceIoControl(memhandle,IOCTL_SHARED_GPU_RESOURCE_GET_UNIX_RESOURCE,NULL, 0, &unix_resource, sizeof(unix_resource),NULL,NULL)) {
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         TRACE("-> kmt handle failed\n");
         NtClose(memhandle);
         return ret;
@@ -1047,7 +976,7 @@ no_resource_size:
     NtClose(wine_server_ptr_handle(unix_resource));
     NtClose(memhandle);
     if (status != STATUS_SUCCESS) {
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         TRACE("-> failed to convert handle to fd\n");
         return ret;
     }
@@ -1055,9 +984,8 @@ no_resource_size:
     TRACE("New texture OPAQUE fd: %d\n", fd);
 
     ret.opaque_fd = fd;
-    ret.flags |= RECEIVER_TEXTURE_UPDATED;
+    ret.flags = TEXTURE_UPDATED;
     receiver->force_update = false;
-    ret.type = 1;
 
     return ret;
 }
@@ -1065,22 +993,14 @@ no_resource_size:
 static struct source_info get_receiver_info_vk (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
-    struct source_info ret = {.opaque_fd = -1};
+    struct source_info ret = {.opaque_fd = -1, .type = 1};
     D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
-
-    TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
-
-    if (!SpoutDXToCIsConnected(spout)) {
-        ret.flags = RECEIVER_DISCONNECTED;
-        TRACE("-> Not connected\n");
-        return ret;
-    }
 
     TRACE("getting spout info\n");
     bool spoutinfo;
 
     if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info, &vkchangexpect))) {
-        ret.flags = RECEIVER_DISCONNECTED;
+        ret.flags = DISCONNECTED;
         TRACE("-> Failed to get sender info (disconnected?)\n");
         return ret;
     }
@@ -1094,6 +1014,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
 
     TRACE("getting spout metadata\n");
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
+        ret.flags = TEXTURE_INVALID;
         WARN("couldn't get metadata\n");
         return ret;
     }
@@ -1119,7 +1040,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
     int fd = kmtovk(info.shareHandle);
 
     if(fd == -1){
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         TRACE("-> failed to convert handle to fd\n");
         return ret;
     }
@@ -1127,8 +1048,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
     TRACE("New texture OPAQUE fd: %d\n", fd);
 
     ret.opaque_fd = fd;
-    ret.flags |= RECEIVER_TEXTURE_UPDATED;
-    ret.type = 1;
+    ret.flags = TEXTURE_UPDATED;
     receiver->force_update = false;
 
     return ret;
@@ -1137,13 +1057,13 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
 static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
     SPOUTDXTOC_RECEIVER *spout = receiver->spout;
     SPOUTDXTOC_SENDERINFO info;
-    struct source_info ret = {.opaque_fd = -1};
+    struct source_info ret = {.opaque_fd = -1, .type = 1};
     D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
     TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
 
     if (!SpoutDXToCIsConnected(spout)) {
-        ret.flags = RECEIVER_DISCONNECTED;
+        ret.flags = DISCONNECTED;
         TRACE("-> Not connected\n");
         return ret;
     }
@@ -1151,7 +1071,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
     bool spoutinfo;
 
     if (!(spoutinfo = SpoutDXToCGetSenderInfo(spout, &info, &vkchangexpect))) {
-        ret.flags = RECEIVER_DISCONNECTED;
+        ret.flags = DISCONNECTED;
         TRACE("-> Failed to get sender info (disconnected?)\n");
         return ret;
     }
@@ -1165,6 +1085,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 
 
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
+        ret.flags = TEXTURE_INVALID;
         WARN("couldn't get metadata\n");
         return ret;
     }
@@ -1190,7 +1111,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
     int fd = d3dkmt_fd_wine_ABI_Receiver(spout, info.shareHandle);
 
     if(fd == -1){
-        ret.flags |= RECEIVER_TEXTURE_INVALID;
+        ret.flags = TEXTURE_INVALID;
         TRACE("-> failed to convert handle to fd\n");
         return ret;
     }
@@ -1198,8 +1119,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
     TRACE("New texture OPAQUE fd: %d\n", fd);
 
     ret.opaque_fd = fd;
-    ret.flags |= RECEIVER_TEXTURE_UPDATED;
-    ret.type = 1;
+    ret.flags = TEXTURE_UPDATED;
     receiver->force_update = false;
 
     return ret;
@@ -1263,7 +1183,7 @@ static void add_receiver(const char *name) {
     InterlockedExchange((volatile LONG *)new_info.changed, 0);
     InterlockedExchange((volatile LONG *)new_info.ready, 0);
     receiver->info = new_info;
-    if (new_info.flags == RECEIVER_TEXTURE_UPDATED)
+    if (new_info.flags == TEXTURE_UPDATED)
         receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
     while(!InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0)){
         TRACE("waiting for startup to provide a response\n");
@@ -1272,7 +1192,6 @@ static void add_receiver(const char *name) {
         ERR("initialization of corresponding pipewire producer have been failed\n");
         free_receiver(receiver);
     }
-    //TODO: error handle this
 }
 
 static void remove_receiver(struct receiver *receiver) {
