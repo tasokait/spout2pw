@@ -2047,16 +2047,16 @@ static NTSTATUS create_source(void *args){
     pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->quit_event);
 
     TRACE("freeing gpu resource\n");
+    vkDeviceWaitIdle(context->vk.device);
+    vkDestroyFence(context->vk.device, context->vk.fence, NULL);
+    vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &context->vk.cmbuf);
+    vkDestroyCommandPool(context->vk.device, context->vk.commandPool, NULL);
     if(context->info->type){
         vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
         vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
     }
-    vkDeviceWaitIdle(context->vk.device);
-    vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &context->vk.cmbuf);
-    vkDestroyFence(context->vk.device, context->vk.fence, NULL);
     vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
     vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
-    vkDestroyCommandPool(context->vk.device, context->vk.commandPool, NULL);
     vkDestroyDevice(context->vk.device, NULL);
 
     if (context->info->dma_buf_fd >= 0) {

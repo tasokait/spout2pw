@@ -1138,8 +1138,6 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
-//TODO: fixing spout receiver re-creation problem
-
 static struct receiver *find_receiver(const char *name) {
     for (uint32_t i = 0; i < num_receivers; i++)
         if (!strcmp(receivers[i]->name, name))
