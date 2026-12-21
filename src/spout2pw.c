@@ -1214,44 +1214,7 @@ static struct receiver *find_receiver(const char *name) {
             return receivers[i];
     return NULL;
 }
-
-static void add_receiver(const char *name) {
-    SPOUTDXTOC_RECEIVER *spout = NULL;
-    spout = SpoutDXToCNewReceiver(name);
-    if (!spout) {
-        TRACE("Failed to create receiver for %s\n", name);
-        return;
-    }
-    struct receiver *receiver = calloc(1, sizeof(struct receiver));
-
-    receiver->name = strdup(name);
-    receiver->info.ret_source = NULL;
-    receiver->spout = spout;
-    receiver->thread = NULL;
-    num_receivers++;
-    receivers = realloc(receivers, sizeof(struct receiver) * num_receivers);
-    receivers[num_receivers - 1] = receiver;
-
-    struct source_info new_info = get_receiver_info(receiver);
-    new_info.changed = calloc(1,sizeof(uint32_t));
-    new_info.ready = calloc(1,sizeof(uint32_t));
-    ERR("PE after alloc: changed=%p\n", new_info.changed);
-    InterlockedExchange((volatile LONG *)new_info.changed, 0);
-    InterlockedExchange((volatile LONG *)new_info.ready, 0);
-    receiver->info = new_info;
-    if (new_info.flags == RECEIVER_TEXTURE_UPDATED)
-        receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
-    while(!InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0)){
-        TRACE("waiting for startup to provide a response\n");
-    }
-    //TODO: error handle this
-}
-
-static void remove_receiver(struct receiver *receiver) {
-    TRACE("Destroying source %s\n", receiver->name);
-    if (receiver->info.ret_source)
-        UNIX_CALL(destroy_source, receiver->info.ret_source);
-
+static void free_receiver(struct receiver *receiver){
     TRACE("Joining thread for %s\n", receiver->name);
     if (receiver->thread){
         WaitForSingleObject(receiver->thread, INFINITE);
@@ -1275,6 +1238,49 @@ free:
     free((void *)receiver->info.changed);
     free((void *)receiver->info.ready);
     free(receiver);
+}
+static void add_receiver(const char *name) {
+    SPOUTDXTOC_RECEIVER *spout = NULL;
+    spout = SpoutDXToCNewReceiver(name);
+    if (!spout) {
+        TRACE("Failed to create receiver for %s\n", name);
+        return;
+    }
+    struct receiver *receiver = calloc(1, sizeof(struct receiver));
+
+    receiver->name = strdup(name);
+    receiver->info.ret_source = NULL;
+    receiver->spout = spout;
+    receiver->thread = NULL;
+    num_receivers++;
+    receivers = realloc(receivers, sizeof(struct receiver) * num_receivers);
+    receivers[num_receivers - 1] = receiver;
+
+    struct source_info new_info = get_receiver_info(receiver);
+    new_info.changed = calloc(1,sizeof(uint32_t));
+    new_info.ready = calloc(1,sizeof(uint32_t));
+    WARN("PE after alloc: changed=%p\n", new_info.changed);
+    InterlockedExchange((volatile LONG *)new_info.changed, 0);
+    InterlockedExchange((volatile LONG *)new_info.ready, 0);
+    receiver->info = new_info;
+    if (new_info.flags == RECEIVER_TEXTURE_UPDATED)
+        receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
+    while(!InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0)){
+        TRACE("waiting for startup to provide a response\n");
+    }
+    if(InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0) < 0){
+        ERR("initialization of corresponding pipewire producer have been failed\n");
+        free_receiver(receiver);
+    }
+    //TODO: error handle this
+}
+
+static void remove_receiver(struct receiver *receiver) {
+    TRACE("Destroying source %s\n", receiver->name);
+    if (receiver->info.ret_source)
+        UNIX_CALL(destroy_source, receiver->info.ret_source);
+
+        free_receiver(receiver);
 }
 
 static DWORD WINAPI sendernames_thread(void *arg) {

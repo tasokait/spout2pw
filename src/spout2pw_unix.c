@@ -128,52 +128,6 @@ struct pwlistener {
     struct pw_consumer *consumers;
 } clisten;
 
-static NTSTATUS errno_to_status(int err) {
-    WINE_TRACE("errno = %d\n", err);
-    switch (err) {
-    case EINVAL:
-        return STATUS_INVALID_PARAMETER;
-
-    case ENOMEDIUM:
-        return STATUS_NO_MEDIA;
-
-    case ENOMEM:
-        return STATUS_NO_MEMORY;
-
-    case ESOCKTNOSUPPORT:
-    case EPROTONOSUPPORT:
-        return STATUS_PROTOCOL_UNREACHABLE;
-
-    case ENOTCONN:
-        return STATUS_CONNECTION_INVALID;
-
-    case EPERM:
-        return STATUS_ACCESS_DENIED;
-
-    case EOPNOTSUPP:
-        return STATUS_NOT_SUPPORTED;
-
-    case ENXIO:
-        return STATUS_NO_SUCH_DEVICE;
-
-    case EBADMSG:
-        return STATUS_INVALID_MESSAGE;
-
-    case EBUSY:
-        return STATUS_DEVICE_BUSY;
-
-    case EMFILE:
-        return STATUS_TOO_MANY_OPENED_FILES;
-
-    case ESTALE:
-        return STATUS_ALREADY_DISCONNECTED;
-
-    default:
-        WINE_FIXME("Converting errno %d to STATUS_UNSUCCESSFUL\n", err);
-        return STATUS_UNSUCCESSFUL;
-    }
-}
-
 static VkFormat spa_to_vk(enum spa_video_format spa){
     switch(spa){
         case SPA_VIDEO_FORMAT_RGBx:
@@ -283,7 +237,6 @@ static const char *const layerNames[] = {"VK_LAYER_KHRONOS_validation"};
 static VkInstance instance = VK_NULL_HANDLE;
 static VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 static VkPhysicalDevice physDevice = VK_NULL_HANDLE;
-static char error_msg[1024];
 
 static VkBool32 vulkan_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                VkDebugUtilsMessageTypeFlagsEXT type,
@@ -603,14 +556,13 @@ static NTSTATUS make_blit_ready(struct vkctx *vk, VkImage source, VkImage destin
     return STATUS_UNSUCCESSFUL;
 }
 
-static void consumer_on_process(void *userdata)
-{
+static void consumer_on_process(void *userdata){
     struct pw_consumer *context = userdata;
     if(context->is_destroying || !context->is_initialized)
         return;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(context->stream);
-    if (b)
-        pw_stream_queue_buffer(context->stream, b);
+    struct pw_buffer *buffer = pw_stream_dequeue_buffer(context->stream);
+    if (buffer)
+        pw_stream_queue_buffer(context->stream, buffer);
 
     vkResetFences(context->vk.device, 1, &context->vk.fence);
     vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
@@ -690,7 +642,7 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         consumer_on_remove_buffer(data, pwbuf);
     }
 
-    context->shared_data.pwfd = (int)pwbuf->buffer->datas[0].fd;
+    context->shared_data.pwfd = pwbuf->buffer->datas[0].fd;
     context->shared_data.ownfd = dup(context->shared_data.pwfd); //copy pipewire fd into ownfd, so we can have our own fd that we can control
     context->shared_data.vkfd = dup(context->shared_data.ownfd); //copy ownfd into vkfd, so vulkan have its own fd, without disrupting anything
     //none of above duplicates are cpu texture copy or gpu texture copy, it is the copy of file descriptor that represents the texture, the reason being, having more control!
@@ -699,6 +651,7 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
 
     TRACE("DMA-BUF ready for Vulkan: fd=%d %ux%u mod=0x%lx stride=%d\n", context->shared_data.pwfd, context->shared_data.width, context->shared_data.height, (unsigned long)context->shared_data.modifier, context->shared_data.stride);
 
+    VkResult res;
     VkSubresourceLayout pw_layout = {
         .offset = context->shared_data.offset,
         .size = 0,
@@ -736,9 +689,11 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
-    VkResult res = vkCreateImage(context->vk.device, &pw_img_info, NULL, &(context->vk.pwimage));
-    if(res != VK_SUCCESS)
+    if((res = vkCreateImage(context->vk.device, &pw_img_info, NULL, &(context->vk.pwimage))) != VK_SUCCESS){
+        close(context->shared_data.vkfd);
         ERR("pipewire vulkan image creation failed: %d\n", res);
+        goto err_close;
+    }
 
     VkMemoryDedicatedRequirements pw_dedicated_reqs = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
@@ -759,9 +714,11 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
     };
 
-    res = context->vk.vkGetMemoryFdPropertiesKHR(context->vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, context->shared_data.vkfd,&pw_fd_props);
-    if(res != VK_SUCCESS)
+    if((res = context->vk.vkGetMemoryFdPropertiesKHR(context->vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, context->shared_data.vkfd,&pw_fd_props)) != VK_SUCCESS){
+        close(context->shared_data.vkfd);
         ERR("pipewire vulkan getting fd properties failed: %d\n", res);
+        goto err_close;
+    }
     uint32_t memoryTypeIndex = UINT32_MAX;
     uint32_t typeBits = pw_mem_reqs2.memoryRequirements.memoryTypeBits & pw_fd_props.memoryTypeBits;
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -797,13 +754,17 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         .allocationSize = pw_mem_reqs2.memoryRequirements.size,
         .memoryTypeIndex = memoryTypeIndex,
     };
-    res = vkAllocateMemory(context->vk.device, &pw_alloc_info, NULL, &(context->vk.pwmemory));
-    if(res != VK_SUCCESS)
+    if((res = vkAllocateMemory(context->vk.device, &pw_alloc_info, NULL, &(context->vk.pwmemory))) != VK_SUCCESS){
+        vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+        close(context->shared_data.vkfd);
         ERR("pipewire vulkan memory allocation failed: %d\n", res);
+        goto err_close;
+    }
     TRACE("allocated vulkan memory\n");
-    res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0);
-    if(res != VK_SUCCESS)
+    if((res = vkBindImageMemory(context->vk.device, context->vk.pwimage, context->vk.pwmemory, 0)) != VK_SUCCESS){
         ERR("pipewire vulkan memory binding failed: %d\n", res);
+        goto err_pw_close;
+    }
     TRACE("binded vulkan image memory\n");
 
     struct receiver_params params = {
@@ -814,6 +775,7 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
     void *ret_ptr = NULL;
     ULONG ret_len = 0;
     KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
+    //TODO: error handle based on callback response
     TRACE("spout sender creation was successful, attempting to import it...\n");
 
     if(context->shared_data.type){
@@ -837,9 +799,11 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         };
 
         TRACE("dx image creation...\n");
-        res = vkCreateImage(context->vk.device, &dx_img_info, NULL, &(context->vk.dximage));
-        if(res != VK_SUCCESS)
+        if((res = vkCreateImage(context->vk.device, &dx_img_info, NULL, &(context->vk.dximage))) != VK_SUCCESS){
+            //TODO: signalling to PE side to remove the dx texture
             ERR("vulkan image creation allocation failed: %d\n", res);
+            goto err_pw_close;
+        }
         const VkImageMemoryRequirementsInfo2 dx_img_reqs_info = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
             .image = context->vk.dximage,
@@ -869,25 +833,43 @@ static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
         };
 
         TRACE("dx memory allocation...\n");
-        res = vkAllocateMemory(context->vk.device, &dx_alloc_info, NULL, &(context->vk.dxmemory));
-        if(res != VK_SUCCESS)
+        if((res = vkAllocateMemory(context->vk.device, &dx_alloc_info, NULL, &(context->vk.dxmemory))) != VK_SUCCESS){
+            vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
             ERR("dx vulkan memory allocation failed: %d\n", res);
+            goto err_pe_close;
+        }
         TRACE("dx memory binding...\n");
-        vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0);
-        if(res != VK_SUCCESS)
+        if((res = vkBindImageMemory(context->vk.device, context->vk.dximage, context->vk.dxmemory, 0)) != VK_SUCCESS){
             ERR("dx vulkan memory binding failed: %d\n", res);
+            goto err_dx_close;
+        }
     }else{
         context->vk.dximage = (VkImage)context->shared_data.vk_image;
     }
 
-    make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format == SPA_VIDEO_FORMAT_BGRA);
+    if(make_blit_ready(&context->vk, context->vk.pwimage, context->vk.dximage, context->shared_data.width, context->shared_data.height, context->format.format == SPA_VIDEO_FORMAT_BGRA)){
+        ERR("making command buffer of blit failed\n");
+        if(context->shared_data.type){
+            goto err_dx_close;
+        }
+        goto err_pe_close;
+    }
 
-    res = vkQueueSubmit(context->vk.queue, 1, &(context->vk.submitInfo), context->vk.fence);
-    vkWaitForFences(context->vk.device, 1, &context->vk.fence, VK_TRUE, UINT64_MAX);
-    if(res != VK_SUCCESS)
-        ERR("pipewire dx vulkan queue submit failed: %d\n", res);
     context->is_initialized = true;
     context->is_changed = false;
+    return;
+    err_dx_close:
+    vkDestroyImage(context->vk.device, context->vk.dximage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
+    err_pe_close:
+    params.dispatch.callback = startup_params.destroy_spout_sender;
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
+    err_pw_close:
+    vkDestroyImage(context->vk.device, context->vk.pwimage, NULL);
+    vkFreeMemory(context->vk.device, context->vk.pwmemory, NULL);
+    err_close:
+    close(context->shared_data.ownfd);
+    pw_stream_set_error(context->stream, -errno, "add_buffer failed: %s", strerror(errno));
 }
 
 static const struct pw_stream_events stream_events = {
@@ -909,18 +891,18 @@ static bool getflag(const char *name) {
 
 static void registry_event_global(void *data, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props){
     struct pwlistener *context = data;
-    const char *name, *klass, *role;
+    const char *name, *class, *role;
 
     if (strcmp(type, PW_TYPE_INTERFACE_Node) != 0 || props == NULL)
         return;
 
     name  = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-    klass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     role  = spa_dict_lookup(props, PW_KEY_MEDIA_ROLE);
 
     if (!name || strncmp(name, "spout:", 6) != 0)
         return;
-    if (!klass || strcmp(klass, "Stream/Output/Video") != 0)
+    if (!class || strcmp(class, "Stream/Output/Video") != 0)
         return;
     if (!role || strcmp(role, "Production") != 0)
         return;
@@ -968,10 +950,10 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
     spa_zero(consumer->stream_listener);
     pw_stream_add_listener(consumer->stream, &consumer->stream_listener, &stream_events, consumer);
     params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                           SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                           SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                           SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                           SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(20,
+                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(20,
                                             SPA_VIDEO_FORMAT_BGRA,
                                             SPA_VIDEO_FORMAT_BGRx,
                                             SPA_VIDEO_FORMAT_ABGR,
@@ -992,19 +974,19 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
                                             SPA_VIDEO_FORMAT_xRGB_210LE,
                                             SPA_VIDEO_FORMAT_RGBA_F16,
                                             SPA_VIDEO_FORMAT_RGBA_F32),
-                                           SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
-                                            &SPA_RECTANGLE(640, 480),
-                                            &SPA_RECTANGLE(1, 1),
-                                            &SPA_RECTANGLE(16384, 16384)),
-                                           SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(
-                                            &SPA_FRACTION(30, 1),
-                                            &SPA_FRACTION(0, 1),
-                                            &SPA_FRACTION(1000, 1)));
-    pw_stream_connect(consumer->stream,
-                      PW_DIRECTION_INPUT,
-                      PW_ID_ANY,
-                      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                      params, 1);
+                                            SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
+                                                &SPA_RECTANGLE(640, 480),
+                                                &SPA_RECTANGLE(1, 1),
+                                                &SPA_RECTANGLE(16384, 16384)),
+                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(
+                                                &SPA_FRACTION(30, 1),
+                                                &SPA_FRACTION(0, 1),
+                                                &SPA_FRACTION(1000, 1)));
+    int status = pw_stream_connect(consumer->stream,
+                        PW_DIRECTION_INPUT,
+                        PW_ID_ANY,
+                        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                        params, 1);
 
     TRACE("pw consumer initialized\n");
 }
@@ -1565,19 +1547,20 @@ static void producer_reneg(void *data){
     struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
 
     params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                           SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                           SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                           SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                           SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
-                                           SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
-                                           SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
-                                           SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
-                                           NULL);
+                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                            SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                            SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                            SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
+                                            SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
+                                            SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
+                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
+                                            NULL);
 
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
     context->buffer_configured = true;
     pw_stream_update_params(context->stream, params, 1);
+    //TODO: error handle this
 }
 static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
     struct producer_ctx *context = (struct producer_ctx*) data;
@@ -1610,8 +1593,7 @@ static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
     context->buffer_configured = true;
 }
 
-static void producer_on_stream_state_changed(void *data, enum pw_stream_state old,enum pw_stream_state state, const char *error)
-{
+static void producer_on_stream_state_changed(void *data, enum pw_stream_state old,enum pw_stream_state state, const char *error){
     struct producer_ctx *context = (struct producer_ctx*)data;
     TRACE("detected state changing\n");
     switch(state){
@@ -1674,19 +1656,18 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                             SPA_PARAM_BUFFERS_dataType,  SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf),
                                             NULL);
     params[1] = spa_pod_builder_add_object(&pw_buffer,
-                                           SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-                                           SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline),
-                                           SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_sync_timeline)));
+                                            SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+                                            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline),
+                                            SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_sync_timeline)));
 
     params[2] = spa_pod_builder_add_object(&pw_buffer,
-                                           SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-                                           SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
-                                           SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
+                                            SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+                                            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+                                            SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
     pw_stream_update_params(context->stream, params, 1);
 }
 
-static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer)
-{
+static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer){
     struct producer_ctx *context = (struct producer_ctx*)data;
     TRACE("deleting pw buffer\n");
 
@@ -1700,8 +1681,7 @@ static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer)
     }
 }
 
-static void producer_on_process(void *data)
-{
+static void producer_on_process(void *data){
     struct producer_ctx *context = (struct producer_ctx*)data;
     //TRACE("on process is happening\n");
     //TODO: checking changed flag situation
@@ -1904,8 +1884,7 @@ static void producer_quit(void *data, uint64_t count){
 }
 
 static NTSTATUS create_source(void *args){
-    int ret = -EINVAL;
-
+    NTSTATUS res = STATUS_SUCCESS;
     struct create_source_params *src_params = args;
     struct producer_ctx *context;
 
@@ -1925,16 +1904,30 @@ static NTSTATUS create_source(void *args){
     context->vk.dxmemory = NULL;
 
     //src_params->ret_source = context;
-    create_vkdevice(&context->vk);
+    if(create_vkdevice(&context->vk) != STATUS_SUCCESS){
+        res = STATUS_NO_MEDIA;
+        ERR("creating vulkan device failed\n");
+        goto free_source;
+    }
     if(context->info->type){
         if(import_texture(context)){
+            res = STATUS_NO_MEDIA;
             ERR("texture import failed\n");
             goto free_source;
         }
     }else{
-        init_pwtexture(context);
+        if(init_pwtexture(context)){
+            res = STATUS_NO_MEDIA;
+            ERR("initializing pipewire texture failed\n");
+            goto free_source;
+        }
         context->vk.dximage = (VkImage)context->info->vk_image;
-        make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
+        if(make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true) != STATUS_SUCCESS){
+            close(context->info->dma_buf_fd);
+            res = STATUS_NO_MEDIA;
+            ERR("making command buffer of blit failed\n");
+            goto free_source;
+        }
     }
     context->loop = pw_main_loop_new(NULL);
     TRACE("created new pw loop\n");
@@ -1977,15 +1970,20 @@ static NTSTATUS create_source(void *args){
     struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
 
     params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                                SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                                SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                                SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
-                                                SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
-                                                SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
-                                                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
-                                                NULL);
+                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                                            SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                                            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                                            SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
+                                            SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
+                                            SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
+                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
+                                            NULL);
     int status = pw_stream_connect(context->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_ALLOC_BUFFERS), params, 1);
+    if(status != 0){
+        res = STATUS_CONNECTION_INVALID;
+        ERR("pipewire producer node connection status failed %i",status);
+        goto free_stream;
+    }
     TRACE("created new pw stream connect state\n");
     context->reneg_event = pw_loop_add_idle(pw_main_loop_get_loop(context->loop), false, producer_reneg, context);
     context->quit_event = pw_loop_add_event(pw_main_loop_get_loop(context->loop), producer_quit, context);
@@ -1996,8 +1994,12 @@ static NTSTATUS create_source(void *args){
     TRACE("starting the new pw loop\n");
     pw_main_loop_run(context->loop);
 
-    TRACE("tearing the producer down");
     pw_stream_disconnect(context->stream);
+    
+    free_stream:
+    TRACE("Flagging to PE side that teardown is about to happen\n");
+    __atomic_exchange_n(context->info->ready, -1, __ATOMIC_ACQ_REL);
+    TRACE("tearing the producer down");
     pw_stream_destroy(context->stream);
     context->stream = NULL;
 
@@ -2032,14 +2034,9 @@ static NTSTATUS create_source(void *args){
     pw_main_loop_destroy(context->loop);
     context->info = NULL;
 
-    free(context);
-    return STATUS_SUCCESS;
-
-    free_stream:
-    //TODO: error handle data creation failing after stream creation
     free_source:
     free(context);
-    return errno_to_status(-ret);
+    return res;
 }
 
 static NTSTATUS destroy_source(void *args) {
