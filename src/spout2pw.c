@@ -1,4 +1,5 @@
 #include <ntdef.h>
+#include <ntstatus.h>
 #include <stdlib.h>
 #define _POSIX_C_SOURCE 200809L
 #if defined(_WIN32)
@@ -27,8 +28,12 @@ static SERVICE_STATUS_HANDLE service_handle;
 static SERVICE_STATUS service_status;
 static int vkchangexpect = 0;
 static HANDLE sendernames_thread_handle = 0;
-static SPOUTDXTOC_SENDERNAMES *spout_names = NULL;
-SPOUTDXTOC_NAMELIST list = {0};
+
+static struct spout_list{
+    CRITICAL_SECTION cs;
+    SPOUTDXTOC_NAMELIST list;
+    SPOUTDXTOC_SENDERNAMES *spout_names;
+} spouts;
 
 static DWORD WINAPI sendernames_thread(void *arg);
 
@@ -312,114 +317,30 @@ static int d3dkmt_fd_wine_ABI_Receiver(SPOUTDXTOC_RECEIVER *spout, uintptr_t kmt
 
     NTSTATUS status;
     int fd = -1;
-    D3DKMT_OPENADAPTERFROMLUID apdapter = {};
-    apdapter.AdapterLuid = SpoutDXToCGetLUIDReciever(spout);
-    D3DKMTOpenAdapterFromLuid(&apdapter);
-    D3DKMT_CREATEDEVICE d3dDevice = {};
-    d3dDevice.hAdapter = apdapter.hAdapter;
-    D3DKMTCreateDevice(&d3dDevice);
-    D3DKMT_QUERYRESOURCEINFO resource_info = {};
-    resource_info.hDevice = d3dDevice.hDevice;
-    resource_info.hGlobalShare = kmt_handle;
-    status = D3DKMTQueryResourceInfo(&resource_info);
-
-    D3DDDI_OPENALLOCATIONINFO *loinfo= (D3DDDI_OPENALLOCATIONINFO *)calloc(resource_info.NumAllocations ? resource_info.NumAllocations : 1, sizeof(D3DDDI_OPENALLOCATIONINFO));
-    void *runtimeData = calloc(resource_info.PrivateRuntimeDataSize ? resource_info.PrivateRuntimeDataSize : 1, 1);
-    void *resPrivData = calloc(resource_info.ResourcePrivateDriverDataSize ? resource_info.ResourcePrivateDriverDataSize : 1, 1);
-    void *totalPrivData = calloc(resource_info.TotalPrivateDriverDataSize ? resource_info.TotalPrivateDriverDataSize : 1, 1);
-    D3DKMT_OPENRESOURCE open;
-    memset(&open, 0, sizeof(open));
-    D3DKMT_FD_DESC_WINE descs;
-
-    resource_info.pPrivateRuntimeData = runtimeData;
-    status = D3DKMTQueryResourceInfo(&resource_info);
-
-    open.hDevice = d3dDevice.hDevice;
-    open.hGlobalShare = kmt_handle;
-    open.NumAllocations = resource_info.NumAllocations;
-    open.pOpenAllocationInfo = loinfo;
-    open.pPrivateRuntimeData = runtimeData;
-    open.PrivateRuntimeDataSize = resource_info.PrivateRuntimeDataSize;
-    open.pResourcePrivateDriverData = resPrivData;
-    open.ResourcePrivateDriverDataSize = resource_info.ResourcePrivateDriverDataSize;
-    open.pTotalPrivateDriverDataBuffer = totalPrivData;
-    open.TotalPrivateDriverDataBufferSize = resource_info.TotalPrivateDriverDataSize;
-
-    status = D3DKMTOpenResource(&open);
-
-    if (status != STATUS_SUCCESS) {
-        ERR("OpenResource failed: 0x%08lX\n", (unsigned long)status);
-        goto exit;
-    }
-
-    D3DKMT_ESCAPE wine_esc = {0};
-    wine_esc.Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE;
-    //technically you want to send resource handle instead of allocation handle, inside of wine ABI atm, allocation handle is being forwarded to resource handle for this but due to structure of wine and aldready decided changes of wine for future, the roles gonna get reversed and fd gonna get saved inside of allocation handle and resource handle will get redirected to allocation handle for sake of backwards compatibility, so for sake of proper forward compatibility with future wine updates we'll send the allocation handle.
-    wine_esc.hContext = loinfo[0].hAllocation;
-    wine_esc.pPrivateDriverData = &descs;
-    wine_esc.PrivateDriverDataSize = sizeof(D3DKMT_FD_DESC_WINE);
-    status = D3DKMTEscape(&wine_esc);
-    if(status != STATUS_SUCCESS){
-        ERR("could not get the kmt metadata with status %d\n",status);
-        goto exit;
-    }else{
-        WARN("Got the matadata with type of %i", descs.Type);
-    }
-    /*if(descs->Type == D3DKMT_FD_NONE_WINE){
-        ERR("the handle does not contain an fd\n");
-        goto exit;
-    }*/
-    wine_esc.Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE;
-    wine_esc.PrivateDriverDataSize = sizeof(fd);
-    status = D3DKMTEscape(&wine_esc);
-    if(status != STATUS_SUCCESS){
-        ERR("could not get the kmt fd with status %d\n", status);
-        goto exit;
-    }
-    fd = *(int *)(wine_esc.pPrivateDriverData);
-    vkchangexpect = num_receivers;
-exit:
-    D3DKMT_DESTROYALLOCATION dest_allocation;
-    memset(&dest_allocation, 0, sizeof(dest_allocation));
-    dest_allocation.hDevice = d3dDevice.hDevice;
-    dest_allocation.hResource = open.hResource;
-    dest_allocation.phAllocationList = NULL;
-    dest_allocation.AllocationCount = 0;
-    D3DKMTDestroyAllocation(&dest_allocation);
+    D3DKMT_DESTROYALLOCATION dest_allocation = {.AllocationCount = 0};
     D3DKMT_DESTROYDEVICE dest_device;
-    memset(&dest_device, 0, sizeof(dest_device));
-    dest_device.hDevice = d3dDevice.hDevice;
-    D3DKMTDestroyDevice(&dest_device);
     D3DKMT_CLOSEADAPTER close_adapter;
-    memset(&close_adapter, 0, sizeof(close_adapter));
-    close_adapter.hAdapter = apdapter.hAdapter;
-    D3DKMTCloseAdapter(&close_adapter);
-    free(loinfo);
-    free(runtimeData);
-    free(resPrivData);
-    free(totalPrivData);
-    return fd;
-}
+    D3DKMT_OPENADAPTERFROMLUID apdapter = {.AdapterLuid = SpoutDXToCGetLUIDReciever(spout)};
 
-static int d3dkmt_fd_wine_ABI_Sender(SPOUTDXTOC_SENDER *spout, uintptr_t kmt_handle){
-    /*this is for wine ABI communication which is in official wine 12.0 and higher(possible lower valve wine builds)
-     *   The ABI works by opening global handle using official d3dkmt ABI and then giving the local handle to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_FD_DESC_WINE to get metadata of the texture as pPrivateDriverData and then giving the same metadata to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_UNIX_FD_WINE to get the actual fd as pPrivateDriverData
-     *   this ABI works for both NT and KMT handles*/
-
-    NTSTATUS status;
-    int fd = -1;
-    D3DKMT_OPENADAPTERFROMLUID apdapter = {};
-    apdapter.AdapterLuid = SpoutDXToCGetLUIDSender(spout);
-    D3DKMTOpenAdapterFromLuid(&apdapter);
+    if((status = D3DKMTOpenAdapterFromLuid(&apdapter)) != STATUS_SUCCESS){
+        ERR("opening LUID failed 0x%lx\n", status);
+        return fd;
+    }
     D3DKMT_CREATEDEVICE d3dDevice = {};
     d3dDevice.hAdapter = apdapter.hAdapter;
-    D3DKMTCreateDevice(&d3dDevice);
+    if((status = D3DKMTCreateDevice(&d3dDevice)) != STATUS_SUCCESS){
+        ERR("creating d3dkmt device failed 0x%lx\n", status);
+        goto err_adapter_close;
+    }
     D3DKMT_QUERYRESOURCEINFO resource_info = {};
     resource_info.hDevice = d3dDevice.hDevice;
     resource_info.hGlobalShare = kmt_handle;
-    status = D3DKMTQueryResourceInfo(&resource_info);
+    if((status = D3DKMTQueryResourceInfo(&resource_info)) != STATUS_SUCCESS){
+        ERR("could not do first query d3dkmt resource info 0x%lx\n", status);
+        goto err_device_close;
+    }
 
-    D3DDDI_OPENALLOCATIONINFO *loinfo= (D3DDDI_OPENALLOCATIONINFO *)calloc(resource_info.NumAllocations ? resource_info.NumAllocations : 1, sizeof(D3DDDI_OPENALLOCATIONINFO));
+    D3DDDI_OPENALLOCATIONINFO *loinfo = (D3DDDI_OPENALLOCATIONINFO *)calloc(resource_info.NumAllocations ? resource_info.NumAllocations : 1, sizeof(D3DDDI_OPENALLOCATIONINFO));
     void *runtimeData = calloc(resource_info.PrivateRuntimeDataSize ? resource_info.PrivateRuntimeDataSize : 1, 1);
     void *resPrivData = calloc(resource_info.ResourcePrivateDriverDataSize ? resource_info.ResourcePrivateDriverDataSize : 1, 1);
     void *totalPrivData = calloc(resource_info.TotalPrivateDriverDataSize ? resource_info.TotalPrivateDriverDataSize : 1, 1);
@@ -428,7 +349,10 @@ static int d3dkmt_fd_wine_ABI_Sender(SPOUTDXTOC_SENDER *spout, uintptr_t kmt_han
     D3DKMT_FD_DESC_WINE descs;
 
     resource_info.pPrivateRuntimeData = runtimeData;
-    status = D3DKMTQueryResourceInfo(&resource_info);
+    if((status = D3DKMTQueryResourceInfo(&resource_info)) != STATUS_SUCCESS){
+        ERR("could not do second query d3dkmt resource info 0x%lx\n", status);
+        goto err_query_close;
+    }
 
     open.hDevice = d3dDevice.hDevice;
     open.hGlobalShare = kmt_handle;
@@ -441,11 +365,9 @@ static int d3dkmt_fd_wine_ABI_Sender(SPOUTDXTOC_SENDER *spout, uintptr_t kmt_han
     open.pTotalPrivateDriverDataBuffer = totalPrivData;
     open.TotalPrivateDriverDataBufferSize = resource_info.TotalPrivateDriverDataSize;
 
-    status = D3DKMTOpenResource(&open);
-
-    if (status != STATUS_SUCCESS) {
+    if ((status = D3DKMTOpenResource(&open)) != STATUS_SUCCESS) {
         ERR("OpenResource failed: 0x%08lX\n", (unsigned long)status);
-        goto exit;
+        goto err_exit;
     }
 
     D3DKMT_ESCAPE wine_esc = {0};
@@ -454,42 +376,151 @@ static int d3dkmt_fd_wine_ABI_Sender(SPOUTDXTOC_SENDER *spout, uintptr_t kmt_han
     wine_esc.hContext = loinfo[0].hAllocation;
     wine_esc.pPrivateDriverData = &descs;
     wine_esc.PrivateDriverDataSize = sizeof(D3DKMT_FD_DESC_WINE);
-    status = D3DKMTEscape(&wine_esc);
-    if(status != STATUS_SUCCESS){
+    if((status = D3DKMTEscape(&wine_esc)) != STATUS_SUCCESS){
         ERR("could not get the kmt metadata with status %d\n",status);
-        goto exit;
-    }else{
-        WARN("Got the matadata with type of %i", descs.Type);
+        goto err_exit;
     }
+    TRACE("Got the matadata with type of %i", descs.Type);
+
     wine_esc.Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE;
     wine_esc.PrivateDriverDataSize = sizeof(fd);
     status = D3DKMTEscape(&wine_esc);
     if(status != STATUS_SUCCESS){
         ERR("could not get the kmt fd with status %d\n", status);
-        goto exit;
+        goto err_exit;
     }
     fd = *(int *)(wine_esc.pPrivateDriverData);
     vkchangexpect = num_receivers;
-exit:
-    D3DKMT_DESTROYALLOCATION dest_allocation;
+
+    err_exit:
     memset(&dest_allocation, 0, sizeof(dest_allocation));
     dest_allocation.hDevice = d3dDevice.hDevice;
     dest_allocation.hResource = open.hResource;
     dest_allocation.phAllocationList = NULL;
-    dest_allocation.AllocationCount = 0;
     D3DKMTDestroyAllocation(&dest_allocation);
-    D3DKMT_DESTROYDEVICE dest_device;
-    memset(&dest_device, 0, sizeof(dest_device));
-    dest_device.hDevice = d3dDevice.hDevice;
-    D3DKMTDestroyDevice(&dest_device);
-    D3DKMT_CLOSEADAPTER close_adapter;
-    memset(&close_adapter, 0, sizeof(close_adapter));
-    close_adapter.hAdapter = apdapter.hAdapter;
-    D3DKMTCloseAdapter(&close_adapter);
+
+    err_query_close:
     free(loinfo);
     free(runtimeData);
     free(resPrivData);
     free(totalPrivData);
+
+    err_device_close:
+    memset(&dest_device, 0, sizeof(dest_device));
+    dest_device.hDevice = d3dDevice.hDevice;
+    D3DKMTDestroyDevice(&dest_device);
+
+    err_adapter_close:
+    memset(&close_adapter, 0, sizeof(close_adapter));
+    close_adapter.hAdapter = apdapter.hAdapter;
+    D3DKMTCloseAdapter(&close_adapter);
+    return fd;
+}
+
+static int d3dkmt_fd_wine_ABI_Sender(SPOUTDXTOC_SENDER *spout, uintptr_t kmt_handle){
+    /*this is for wine ABI communication which is in official wine 12.0 and higher(possible lower valve wine builds)
+     The ABI works by opening global handle using* official d3dkmt ABI and then giving the local handle to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_FD_DESC_WINE to get metadata of the texture as pPrivateDriverData and then giving the same metadata to wine specific d3dkmt escape type D3DKMT_ESCAPE_GET_UNIX_FD_WINE to get the actual fd as pPrivateDriverData
+     this ABI works for both NT and KMT handles*/
+
+    NTSTATUS status;
+    int fd = -1;
+    D3DKMT_DESTROYALLOCATION dest_allocation = {.AllocationCount = 0};
+    D3DKMT_DESTROYDEVICE dest_device;
+    D3DKMT_CLOSEADAPTER close_adapter;
+    D3DKMT_OPENADAPTERFROMLUID apdapter = {.AdapterLuid = SpoutDXToCGetLUIDSender(spout)};
+
+    if((status = D3DKMTOpenAdapterFromLuid(&apdapter)) != STATUS_SUCCESS){
+        ERR("opening LUID failed 0x%lx\n", status);
+        return fd;
+    }
+    D3DKMT_CREATEDEVICE d3dDevice = {};
+    d3dDevice.hAdapter = apdapter.hAdapter;
+    if((status = D3DKMTCreateDevice(&d3dDevice)) != STATUS_SUCCESS){
+        ERR("creating d3dkmt device failed 0x%lx\n", status);
+        goto err_adapter_close;
+    }
+    D3DKMT_QUERYRESOURCEINFO resource_info = {};
+    resource_info.hDevice = d3dDevice.hDevice;
+    resource_info.hGlobalShare = kmt_handle;
+    if((status = D3DKMTQueryResourceInfo(&resource_info)) != STATUS_SUCCESS){
+        ERR("could not do first query d3dkmt resource info 0x%lx\n", status);
+        goto err_device_close;
+    }
+
+    D3DDDI_OPENALLOCATIONINFO *loinfo = (D3DDDI_OPENALLOCATIONINFO *)calloc(resource_info.NumAllocations ? resource_info.NumAllocations : 1, sizeof(D3DDDI_OPENALLOCATIONINFO));
+    void *runtimeData = calloc(resource_info.PrivateRuntimeDataSize ? resource_info.PrivateRuntimeDataSize : 1, 1);
+    void *resPrivData = calloc(resource_info.ResourcePrivateDriverDataSize ? resource_info.ResourcePrivateDriverDataSize : 1, 1);
+    void *totalPrivData = calloc(resource_info.TotalPrivateDriverDataSize ? resource_info.TotalPrivateDriverDataSize : 1, 1);
+    D3DKMT_OPENRESOURCE open;
+    memset(&open, 0, sizeof(open));
+    D3DKMT_FD_DESC_WINE descs;
+
+    resource_info.pPrivateRuntimeData = runtimeData;
+    if((status = D3DKMTQueryResourceInfo(&resource_info)) != STATUS_SUCCESS){
+        ERR("could not do second query d3dkmt resource info 0x%lx\n", status);
+        goto err_query_close;
+    }
+
+    open.hDevice = d3dDevice.hDevice;
+    open.hGlobalShare = kmt_handle;
+    open.NumAllocations = resource_info.NumAllocations;
+    open.pOpenAllocationInfo = loinfo;
+    open.pPrivateRuntimeData = runtimeData;
+    open.PrivateRuntimeDataSize = resource_info.PrivateRuntimeDataSize;
+    open.pResourcePrivateDriverData = resPrivData;
+    open.ResourcePrivateDriverDataSize = resource_info.ResourcePrivateDriverDataSize;
+    open.pTotalPrivateDriverDataBuffer = totalPrivData;
+    open.TotalPrivateDriverDataBufferSize = resource_info.TotalPrivateDriverDataSize;
+
+    if ((status = D3DKMTOpenResource(&open)) != STATUS_SUCCESS) {
+        ERR("OpenResource failed: 0x%08lX\n", (unsigned long)status);
+        goto err_exit;
+    }
+
+    D3DKMT_ESCAPE wine_esc = {0};
+    wine_esc.Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE;
+    //technically you want to send resource handle instead of allocation handle, inside of wine ABI atm, allocation handle is being redirected to resource handle for this but due to structure of wine and aldready decided changes of wine for future, the roles gonna get reversed and fd gonna get saved inside of allocation handle and resource handle will get redirected to allocation handle for sake of backwards compatibility, so for sake of proper forward compatibility with future wine updates we'll send the allocation handle.
+    wine_esc.hContext = loinfo[0].hAllocation;
+    wine_esc.pPrivateDriverData = &descs;
+    wine_esc.PrivateDriverDataSize = sizeof(D3DKMT_FD_DESC_WINE);
+    if((status = D3DKMTEscape(&wine_esc)) != STATUS_SUCCESS){
+        ERR("could not get the kmt metadata with status %d\n",status);
+        goto err_exit;
+    }
+    TRACE("Got the matadata with type of %i", descs.Type);
+
+    wine_esc.Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE;
+    wine_esc.PrivateDriverDataSize = sizeof(fd);
+    status = D3DKMTEscape(&wine_esc);
+    if(status != STATUS_SUCCESS){
+        ERR("could not get the kmt fd with status %d\n", status);
+        goto err_exit;
+    }
+    fd = *(int *)(wine_esc.pPrivateDriverData);
+    vkchangexpect = num_receivers;
+
+    err_exit:
+    memset(&dest_allocation, 0, sizeof(dest_allocation));
+    dest_allocation.hDevice = d3dDevice.hDevice;
+    dest_allocation.hResource = open.hResource;
+    dest_allocation.phAllocationList = NULL;
+    D3DKMTDestroyAllocation(&dest_allocation);
+
+    err_query_close:
+    free(loinfo);
+    free(runtimeData);
+    free(resPrivData);
+    free(totalPrivData);
+
+    err_device_close:
+    memset(&dest_device, 0, sizeof(dest_device));
+    dest_device.hDevice = d3dDevice.hDevice;
+    D3DKMTDestroyDevice(&dest_device);
+
+    err_adapter_close:
+    memset(&close_adapter, 0, sizeof(close_adapter));
+    close_adapter.hAdapter = apdapter.hAdapter;
+    D3DKMTCloseAdapter(&close_adapter);
     return fd;
 }
 
@@ -582,15 +613,16 @@ static int kmtovk(uintptr_t kmt_handle){
     }
     
     HANDLE testhandle = wine_server_ptr_handle(fdhandle);
-    status = wine_server_handle_to_fd(testhandle ,GENERIC_ALL, &fd, NULL);
-    NtClose(testhandle);
-    if(status != STATUS_SUCCESS){
-        ERR("Couldn't get the fd: %d\n", status);
-        return fd;
+    if((status = wine_server_handle_to_fd(testhandle ,GENERIC_ALL, &fd, NULL)) != STATUS_SUCCESS){
+        ERR("could not open wine handle pointer 0x%lx", status);
+        goto close;
     }
 
     vkchangexpect = num_receivers;
     TRACE("handle is %lx, with number of Receivers of: %d and expecting changes with the amount of: %d\n",testhandle, num_receivers, vkchangexpect);
+
+    close:
+    NtClose(testhandle);
     return fd;
 }
 
@@ -606,10 +638,8 @@ static HANDLE open_shared_resource(uintptr_t kmt_handle) {
     inbuff.kmt_handle = wine_server_obj_handle((HANDLE)kmt_handle);
 
     if (!DeviceIoControl(shared_resource,IOCTL_SHARED_GPU_RESOURCE_OPEN,&inbuff, sizeof(inbuff),NULL, 0,NULL,NULL)) {
-        ERR("DeviceIoControl(IOCTL_SHARED_GPU_RESOURCE_OPEN) failed (error %lu)\n", GetLastError());
-        ERR("kmt_handle raw value: 0x%x\n", kmt_handle);
-        ERR("inbuff.kmt_handle: 0x%x\n", inbuff.kmt_handle);
-        ERR("sizeof(inbuff): %zu\n", sizeof(inbuff));
+        ERR("DeviceIoControl(IOCTL_SHARED_GPU_RESOURCE_OPEN) failed (error %lu)\n kmt_handle raw value: 0x%x\n inbuff.kmt_handle: 0x%x\n sizeof(inbuff): %zu\n",
+            GetLastError(), kmt_handle, inbuff.kmt_handle, sizeof(inbuff));
         CloseHandle(shared_resource);
         return INVALID_HANDLE_VALUE;
     }
@@ -637,25 +667,23 @@ static NTSTATUS get_shared_info(HANDLE handle, struct shared_resource_info *info
     return STATUS_SUCCESS;
 }
 
-//TODO: instead of pausing and resuming the main thread, make it mutex based so threads wait for each other, that would bring down total CPU clock usage with less latency.
 //TODO: error handle these sender functions
 static NTSTATUS WINAPI kmt_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
-    //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
-    if(sendernames_thread_handle)
-        SuspendThread(sendernames_thread_handle);
-    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spout_names, &(consumer->handle));
+
+    EnterCriticalSection(&spouts.cs);
+    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spouts.spout_names, &(consumer->handle));
     SPOUTDXTOC_NAMELIST new_list = {0};
     SPOUTDXTOC_NAMELIST added = {0};
     SPOUTDXTOC_NAMELIST removed = {0};
-    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
-    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&spouts.list);
     SpoutDXToCNamelistClear(&added);
     SpoutDXToCNamelistClear(&removed);
-    list = new_list;
-    if(sendernames_thread_handle)
-        ResumeThread(sendernames_thread_handle);
+    spouts.list = new_list;
+    LeaveCriticalSection(&spouts.cs);
+
     HANDLE memhandle = open_shared_resource(consumer->handle);
     obj_handle_t unix_resource;
     DeviceIoControl(memhandle,IOCTL_SHARED_GPU_RESOURCE_GET_UNIX_RESOURCE,NULL, 0, &unix_resource, sizeof(unix_resource),NULL,NULL);
@@ -668,20 +696,18 @@ static NTSTATUS WINAPI kmt_create_spout_sender(void *args, ULONG size){
 static NTSTATUS WINAPI vk_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
-    //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
-    if(sendernames_thread_handle)
-        SuspendThread(sendernames_thread_handle);
-    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spout_names, &(consumer->handle));
+    EnterCriticalSection(&spouts.cs);
+    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spouts.spout_names, &(consumer->handle));
     SPOUTDXTOC_NAMELIST new_list = {0};
     SPOUTDXTOC_NAMELIST added = {0};
     SPOUTDXTOC_NAMELIST removed = {0};
-    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
-    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&spouts.list);
     SpoutDXToCNamelistClear(&added);
     SpoutDXToCNamelistClear(&removed);
-    list = new_list;
-    if(sendernames_thread_handle)
-        ResumeThread(sendernames_thread_handle);
+    spouts.list = new_list;
+    LeaveCriticalSection(&spouts.cs);
+
     consumer->dxfd = kmtovk(consumer->handle);
     consumer->type = 1;
     return STATUS_SUCCESS;
@@ -690,20 +716,17 @@ static NTSTATUS WINAPI interop_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
     NTSTATUS status = STATUS_SUCCESS;
-    //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
-    if(sendernames_thread_handle)
-        SuspendThread(sendernames_thread_handle);
-    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spout_names, &(consumer->handle));
+    EnterCriticalSection(&spouts.cs);
+    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spouts.spout_names, &(consumer->handle));
     SPOUTDXTOC_NAMELIST new_list = {0};
     SPOUTDXTOC_NAMELIST added = {0};
     SPOUTDXTOC_NAMELIST removed = {0};
-    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
-    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&spouts.list);
     SpoutDXToCNamelistClear(&added);
     SpoutDXToCNamelistClear(&removed);
-    list = new_list;
-    if(sendernames_thread_handle)
-        ResumeThread(sendernames_thread_handle);
+    spouts.list = new_list;
+    LeaveCriticalSection(&spouts.cs);
 
     ID3D11Texture2D *sharedTexture = NULL;
 
@@ -729,19 +752,18 @@ static NTSTATUS WINAPI ABI_create_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
     //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
-    if(sendernames_thread_handle)
-        SuspendThread(sendernames_thread_handle);
-    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spout_names, &(consumer->handle));
+    EnterCriticalSection(&spouts.cs);
+    consumer->spout_sender = SpoutDXToCAddSender(consumer->name, consumer->width, consumer->height, DXGI_FORMAT_B8G8R8A8_UNORM, spouts.spout_names, &(consumer->handle));
     SPOUTDXTOC_NAMELIST new_list = {0};
     SPOUTDXTOC_NAMELIST added = {0};
     SPOUTDXTOC_NAMELIST removed = {0};
-    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
-    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&spouts.list);
     SpoutDXToCNamelistClear(&added);
     SpoutDXToCNamelistClear(&removed);
-    list = new_list;
-    if(sendernames_thread_handle)
-        ResumeThread(sendernames_thread_handle);
+    spouts.list = new_list;
+    LeaveCriticalSection(&spouts.cs);
+
     consumer->dxfd = d3dkmt_fd_wine_ABI_Sender(consumer->spout_sender ,consumer->handle);
     consumer->type = 1;
     return STATUS_SUCCESS;
@@ -749,20 +771,18 @@ static NTSTATUS WINAPI ABI_create_spout_sender(void *args, ULONG size){
 static NTSTATUS WINAPI destroy_spout_sender(void *args, ULONG size){
     struct receiver_params *params = args;
     struct pw_consumer_shared *consumer = params->receiver;
-    if(sendernames_thread_handle)
-        SuspendThread(sendernames_thread_handle);
-    //preventing a race condition where the sender names are being updated and the thread needs to loop, so before sender names being updated, it detects a new sender name and registers itself
-    SpoutDXToCFreeSender(consumer->spout_sender, spout_names, consumer->name);
+    EnterCriticalSection(&spouts.cs);
+    SpoutDXToCFreeSender(consumer->spout_sender, spouts.spout_names, consumer->name);
     SPOUTDXTOC_NAMELIST new_list = {0};
     SPOUTDXTOC_NAMELIST added = {0};
     SPOUTDXTOC_NAMELIST removed = {0};
-    SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed);
-    SpoutDXToCNamelistClear(&list);
+    SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed);
+    SpoutDXToCNamelistClear(&spouts.list);
     SpoutDXToCNamelistClear(&added);
     SpoutDXToCNamelistClear(&removed);
-    list = new_list;
-    if(sendernames_thread_handle)
-        ResumeThread(sendernames_thread_handle);
+    spouts.list = new_list;
+    LeaveCriticalSection(&spouts.cs);
+
     TRACE("sender destroyed returning...\n");
     return STATUS_SUCCESS;
 }
@@ -1238,9 +1258,10 @@ static DWORD WINAPI sendernames_thread(void *arg) {
         SPOUTDXTOC_NAMELIST new_list = {0};
         SPOUTDXTOC_NAMELIST added = {0};
         SPOUTDXTOC_NAMELIST removed = {0};
-
-        if (!SpoutDXToCGetSenderList(spout_names, &list, &new_list, &added, &removed)) {
+        EnterCriticalSection(&spouts.cs);
+        if (!SpoutDXToCGetSenderList(spouts.spout_names, &spouts.list, &new_list, &added, &removed)) {
             SpoutDXToCNamelistClear(&new_list);
+            LeaveCriticalSection(&spouts.cs);
             continue;
         }
 
@@ -1260,10 +1281,11 @@ static DWORD WINAPI sendernames_thread(void *arg) {
             add_receiver(added.list[i]);
         }
 
-        SpoutDXToCNamelistClear(&list);
+        SpoutDXToCNamelistClear(&spouts.list);
         SpoutDXToCNamelistClear(&added);
         SpoutDXToCNamelistClear(&removed);
-        list = new_list;
+        spouts.list = new_list;
+        LeaveCriticalSection(&spouts.cs);
     } while (WaitForSingleObject(exit_event, 100) == WAIT_TIMEOUT);
 
     TRACE("Sendernames thread returning\n");
@@ -1389,8 +1411,9 @@ restart:
 
     starting:
     // NOTE: There is no point continuing if it is.
-    spout_names = SpoutDXToCNewSenderNames();
-    if (spout_names == NULL) {
+    InitializeCriticalSection(&spouts.cs);
+    spouts.spout_names = SpoutDXToCNewSenderNames();
+    if (spouts.spout_names == NULL) {
         msg = "Error initializing spoutdxtoc.dll";
         goto stop;
     }
@@ -1442,7 +1465,8 @@ restart:
     }
 
     TRACE("Freeing sender names\n");
-    SpoutDXToCFreeSenderNames(spout_names);
+    SpoutDXToCFreeSenderNames(spouts.spout_names);
+    DeleteCriticalSection(&spouts.cs);
 
     if (do_restart) {
         do_restart = false;
@@ -1450,9 +1474,8 @@ restart:
     }
 
 stop:
-    if (ret != STATUS_SUCCESS) {
+    if (ret != STATUS_SUCCESS)
         show_error(ret, msg);
-    }
 
     FreeConsole();
     service_status.dwCurrentState = SERVICE_STOPPED;
