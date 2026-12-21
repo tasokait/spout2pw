@@ -629,7 +629,6 @@ static void consumer_on_remove_buffer(void *data, struct pw_buffer *pwbuf){
         context->is_initialized = false;
     }
     TRACE("buffer data destroyed\n");
-    //free(context);
 }
 
 static void consumer_on_add_buffer(void *data, struct pw_buffer *pwbuf){
@@ -1050,11 +1049,24 @@ static NTSTATUS initpw(void *args){
     clisten.core = pw_context_connect(clisten.context, NULL, 0);
     clisten.registry = pw_core_get_registry(clisten.core, PW_VERSION_REGISTRY, 0);
     spa_zero(clisten.registry_listener);
-    pw_registry_add_listener(clisten.registry, &clisten.registry_listener, &registry_events, &clisten);
+    int status = pw_registry_add_listener(clisten.registry, &clisten.registry_listener, &registry_events, &clisten);
+    if(status != 0){
+        ERR("registery of pipewire listener failed %i\n", status);
+        goto err_close;
+    }
     TRACE("pipewire listener initialized, running pw loop\n");
-    pw_main_loop_run(clisten.loop);
+    if((status = pw_main_loop_run(clisten.loop)) != 0){
+        spa_hook_remove(&clisten.registry_listener);
+        ERR("Running of pipewire listener loop failed %i\n", status);
+        goto err_close;
+    }
     TRACE("pipewire listener thread finished\n");
     return STATUS_SUCCESS;
+
+    err_close:
+    pw_context_destroy(clisten.context);
+    pw_main_loop_destroy(clisten.loop);
+    return STATUS_UNSUCCESSFUL;
 }
 
 static VkFormat dx_to_vkformat(uint32_t format) {
@@ -1524,7 +1536,10 @@ static int import_texture(struct producer_ctx *context) {
 static void producer_reneg(void *data){
     struct producer_ctx *context = (struct producer_ctx*) data;
 
-    pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, false);
+    int status = pw_loop_enable_idle(pw_main_loop_get_loop(context->loop), context->reneg_event, false);
+    if(status != 0){
+        ERR("could not change idle state %i\n", status);
+    }
 
     vkFreeCommandBuffers(context->vk.device, context->vk.commandPool, 1, &(context->vk.cmbuf));
     vkDestroyFence(context->vk.device, context->vk.fence, NULL);
@@ -1539,11 +1554,17 @@ static void producer_reneg(void *data){
         vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
         close(context->info->old_opaque_fd);
         context->info->old_opaque_fd = -1;
-        import_texture(context);
+        if(import_texture(context)){
+
+        }
     }else{
         context->vk.dximage = (VkImage)context->info->vk_image;
-        init_pwtexture(context);
-        make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true);
+        if(init_pwtexture(context)){
+
+        }
+        if(make_blit_ready(&context->vk, context->vk.dximage, context->vk.pwimage, context->info->width, context->info->height, true) != STATUS_SUCCESS){
+
+        }
     }
 
     uint8_t buffer[1024];
@@ -1565,7 +1586,7 @@ static void producer_reneg(void *data){
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
     context->buffer_configured = true;
-    pw_stream_update_params(context->stream, params, 1);
+    status = pw_stream_update_params(context->stream, params, 1);
     //TODO: error handle this
 }
 static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
@@ -1628,6 +1649,7 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
     if(spa_format_video_raw_parse(param, &info) < 0 || (context->buffer_configured && context->format.format == info.format && context->format.size.width == info.size.width && context->format.size.height == info.size.height && context->format.framerate.num == info.framerate.num && context->format.framerate.denom == info.framerate.denom && context->format.modifier == info.modifier))
         return;
 
+    int status;
     context->format = info;
 
     const struct spa_pod_prop *mod_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
@@ -1649,7 +1671,7 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                                 SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
                                                 NULL);
 
-        pw_stream_update_params(context->stream, params, 1);
+        status = pw_stream_update_params(context->stream, params, 1);
         return;
     }
     const struct spa_pod *params[3];
@@ -1670,7 +1692,8 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                             SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
                                             SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
                                             SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
-    pw_stream_update_params(context->stream, params, 1);
+    status = pw_stream_update_params(context->stream, params, 1);
+    //TODO: error handle this
 }
 
 static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer){
@@ -1734,6 +1757,7 @@ static void producer_on_process(void *data){
         return;
 
     int res = pw_stream_queue_buffer(context->stream, pw_buffer);
+    //TODO: make a debug compiling mode and error handle this only in debug compiling, for optimization
 }
 
 static NTSTATUS startup(void *args) {
@@ -1886,7 +1910,11 @@ static NTSTATUS startup(void *args) {
 static void producer_quit(void *data, uint64_t count){
     //this function just signals
     struct producer_ctx *context = data;
-    pw_main_loop_quit(context->loop);
+    int status = pw_main_loop_quit(context->loop);
+    if(status != 0){
+        ERR("producer could not quite properly %i\n",status);
+        pw_stream_set_error(context->stream, -errno, "producer quite failed: %s", strerror(errno));
+    }
 }
 
 static NTSTATUS create_source(void *args){
@@ -2049,7 +2077,11 @@ static NTSTATUS destroy_source(void *args) {
     struct producer_ctx *context = args;
     TRACE("destroy source got called\n");
     //context->quit = true;
-    pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->quit_event);
+    int status = pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->quit_event);
+    if(status != 0){
+        pw_stream_set_error(context->stream, -errno, "add_buffer failed: %s", strerror(errno));
+        return STATUS_UNSUCCESSFUL;
+    }
     return STATUS_SUCCESS;
 }
 
