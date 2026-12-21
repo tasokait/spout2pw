@@ -990,8 +990,14 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
         goto err_close;
     }
     TRACE("pw consumer initialized\n");
+    return;
 
     err_close:
+    context->consumers = consumer->next;
+    if (consumer->vk.device) {
+        vkDestroyCommandPool(consumer->vk.device, consumer->vk.commandPool, NULL);
+        vkDestroyDevice(consumer->vk.device, NULL);
+    }
     free(consumer->shared_data.name);
     free(consumer);
 }
