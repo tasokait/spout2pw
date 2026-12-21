@@ -814,14 +814,6 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
     struct source_info ret = {.opaque_fd = -1, .type = 0};
     D3D11_TEXTURE2D_DESC1 dxmetadata = {0};
 
-    /*TRACE("Updating receiver %p -> %p (%s)\n", receiver, spout, receiver->name);
-
-    if (!SpoutDXToCIsConnected(spout)) {
-        ret.flags = RECEIVER_DISCONNECTED;
-        TRACE("-> Not connected\n");
-        return ret;
-    }*/ // -> TODO: put a similare block on the main thread check loop, so when the change flag is set, we are sure that the connection is correct, that would probably mitigate DXVK falling behind on sender re-creation
-
     TRACE("getting spout info\n");
     bool spoutinfo;
 
@@ -1146,7 +1138,7 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
-//TODO: on topic of SPOUTDXTOC, sometimes some programs when they get resized too much too fast, they would delete and recreate their spout sharing, which triggers a destruction and creation of pipewire, before the texture is open-able, to mitigate this, somewhere, on the re-creation path, we should wait for texture to be open-able.
+//TODO: fixing spout receiver re-creation problem
 
 static struct receiver *find_receiver(const char *name) {
     for (uint32_t i = 0; i < num_receivers; i++)
