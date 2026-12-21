@@ -913,22 +913,7 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
     uint8_t buffer[1024];
     struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     const struct spa_pod *params[1];
-    //size_t cindex;
-    const char* prepend = "consumer:";
-    char *final_name = calloc(1,256);
-    strcpy(final_name, prepend);
-    strcat(final_name, name);
-
-    pwprops = pw_properties_new(
-        PW_KEY_MEDIA_TYPE,       "Video",
-        PW_KEY_MEDIA_CATEGORY,   "Capture",
-        PW_KEY_MEDIA_ROLE,       "Production",
-        PW_KEY_MEDIA_CLASS,      "Stream/Input/Video",
-        PW_KEY_NODE_NAME,        final_name,
-        PW_KEY_TARGET_OBJECT,    name,
-        NULL);
     consumer = calloc(1, sizeof(struct pw_consumer));
-    consumer->shared_data.name = final_name;
     consumer->id = id;
     consumer->next = context->consumers;
     consumer->shared_data.pwfd = -1;
@@ -944,7 +929,23 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
     consumer->is_destroying = false;
     consumer->is_changed = false;
     context->consumers = consumer;
-    create_vkdevice(&consumer->vk);
+    if(create_vkdevice(&consumer->vk)){
+        ERR("creating vulkan device failed\n");
+        goto err_close;
+    }
+    const char* prepend = "consumer:";
+    char *final_name = calloc(1,256);
+    strcpy(final_name, prepend);
+    strcat(final_name, name);
+    consumer->shared_data.name = final_name;
+    pwprops = pw_properties_new(
+        PW_KEY_MEDIA_TYPE,       "Video",
+        PW_KEY_MEDIA_CATEGORY,   "Capture",
+        PW_KEY_MEDIA_ROLE,       "Production",
+        PW_KEY_MEDIA_CLASS,      "Stream/Input/Video",
+        PW_KEY_NODE_NAME,        final_name,
+        PW_KEY_TARGET_OBJECT,    name,
+        NULL);
     consumer->stream = pw_stream_new(clisten.core, final_name, pwprops);
     TRACE("new pw stream got made\n");
     spa_zero(consumer->stream_listener);
@@ -982,13 +983,18 @@ static void registry_event_global(void *data, uint32_t id, uint32_t permissions,
                                                 &SPA_FRACTION(30, 1),
                                                 &SPA_FRACTION(0, 1),
                                                 &SPA_FRACTION(1000, 1)));
-    int status = pw_stream_connect(consumer->stream,
-                        PW_DIRECTION_INPUT,
-                        PW_ID_ANY,
-                        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                        params, 1);
-
+    int status = pw_stream_connect(consumer->stream, PW_DIRECTION_INPUT, PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1);
+    if(status != 0){
+        spa_hook_remove(&consumer->stream_listener);
+        pw_stream_destroy(consumer->stream);
+        ERR("pipewire consumer node connection status failed %i",status);
+        goto err_close;
+    }
     TRACE("pw consumer initialized\n");
+
+    err_close:
+    free(consumer->shared_data.name);
+    free(consumer);
 }
 
 static void registry_event_global_remove(void *data, uint32_t id){
