@@ -827,6 +827,7 @@ static struct source_info get_receiver_info_interop (struct receiver *receiver){
 
     ret.usage = info.usage;
     ret.fps = info.fps;
+    ret.kmt_handle = info.shareHandle;
 
     receiver->force_update = true;
 
@@ -901,12 +902,11 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
         return ret;
     }
 
-    uintptr_t share_handle = info.shareHandle;
-
     TRACE("Sender %s: %dx%d fps=%f fmt=%d handle=0x%lx usage=0x%x changed=%d\n", receiver->name, info.width, info.height, info.fps,info.format, info.shareHandle, info.usage, info.changed);
 
     ret.usage = info.usage;
     ret.fps = info.fps;
+    ret.kmt_handle = info.shareHandle;
 
     if(!spoutinfo || SpoutDXToCGetMetaData(spout, &dxmetadata)){
         ret.flags = TEXTURE_INVALID;
@@ -921,7 +921,7 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
         return ret;
     }
 
-    TRACE("Share handle opened: 0x%lx -> 0x%lx\n", share_handle, HandleToLong(memhandle));
+    TRACE("Share handle opened: 0x%lx -> 0x%lx\n",  ret.kmt_handle, HandleToLong(memhandle));
 
     Sleep(50);
 
@@ -1021,6 +1021,7 @@ static struct source_info get_receiver_info_vk (struct receiver *receiver) {
 
     ret.usage = info.usage;
     ret.fps = info.fps;
+    ret.kmt_handle = info.shareHandle;
 
     receiver->force_update = true;
 
@@ -1138,6 +1139,9 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
+//TODO: fix sometimes on re-negotiation, the frame freezes
+//TODO: fix sometimes on re-negotiation that needs re-initialization, the whole process crashes at SpoutDXToCGetMetaData
+//TODO: fix sometimes on re-negotiation that needs re-initialization, spout sender translation path gets mixed up and gets translated back into spout receiver
 static struct receiver *find_receiver(const char *name) {
     for (uint32_t i = 0; i < num_receivers; i++)
         if (!strcmp(receivers[i]->name, name))
@@ -1193,15 +1197,19 @@ static void add_receiver(const char *name) {
     InterlockedExchange((volatile LONG *)new_info.changed, 0);
     InterlockedExchange((volatile LONG *)new_info.ready, 0);
     receiver->info = new_info;
-    if (new_info.flags == TEXTURE_UPDATED)
-        receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
+    if (new_info.flags != TEXTURE_UPDATED)
+        goto err_close;
+    receiver->thread = CreateThread(NULL, 0, receiver_thread, receiver, 0, 0);
     while(!InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0)){
         TRACE("waiting for startup to provide a response\n");
     }
     if(InterlockedCompareExchange((volatile LONG *)receiver->info.ready, 0, 0) < 0){
         ERR("initialization of corresponding pipewire producer have been failed\n");
-        free_receiver(receiver);
+        goto err_close;
     }
+    return;
+    err_close:
+    free_receiver(receiver);
 }
 
 static void remove_receiver(struct receiver *receiver) {
@@ -1209,7 +1217,7 @@ static void remove_receiver(struct receiver *receiver) {
     if (receiver->info.ret_source)
         UNIX_CALL(destroy_source, receiver->info.ret_source);
 
-        free_receiver(receiver);
+    free_receiver(receiver);
 }
 
 static DWORD WINAPI sendernames_thread(void *arg) {
@@ -1220,29 +1228,29 @@ static DWORD WINAPI sendernames_thread(void *arg) {
 
         for (uint32_t i = 0; i < num_receivers; i++){
             SPOUTDXTOC_SENDERINFO info;
-            if (SpoutDXToCGetSenderInfo(receivers[i]->spout, &info, &vkchangexpect)) {
-                if(info.changed){
-                    //signalling to unix side that re-negotiation is necessary.
-                    //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
-                    //TODO: make it based on spout2 signal
-                    struct source_info newinfo = get_receiver_info(receivers[i]);
-                    WARN("Texture changed out under us (0x%lx -> 0x%lx)\n",info.shareHandle, newinfo.kmt_handle);
-                    receivers[i]->info.width = newinfo.width;
-                    receivers[i]->info.height = newinfo.height;
-                    receivers[i]->info.fps = newinfo.fps;
-                    receivers[i]->info.kmt_handle = newinfo.kmt_handle;
-                    receivers[i]->info.format = newinfo.format;
-                    receivers[i]->info.usage = newinfo.usage;
-                    receivers[i]->info.bind_flags = newinfo.bind_flags;
-                    receivers[i]->info.resource_size = newinfo.resource_size;
-                    if(receivers[i]->info.type){
-                        receivers[i]->info.old_opaque_fd = receivers[i]->info.opaque_fd;
-                        receivers[i]->info.opaque_fd = newinfo.opaque_fd;
-                    }
-                    else
-                        receivers[i]->info.vk_image = newinfo.vk_image;
-                    InterlockedExchange((volatile LONG *)receivers[i]->info.changed, 1);
+            if (SpoutDXToCGetSenderInfo(receivers[i]->spout, &info, &vkchangexpect) && info.changed) {
+                //signalling to unix side that re-negotiation is necessary.
+                //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
+                //TODO: make it based on spout2 signal
+                struct source_info newinfo = get_receiver_info(receivers[i]);
+                if(newinfo.flags != TEXTURE_UPDATED)
+                    continue;
+                WARN("Texture changed out under us (0x%lx -> 0x%lx)\n",info.shareHandle, newinfo.kmt_handle);
+                receivers[i]->info.width = newinfo.width;
+                receivers[i]->info.height = newinfo.height;
+                receivers[i]->info.fps = newinfo.fps;
+                receivers[i]->info.kmt_handle = newinfo.kmt_handle;
+                receivers[i]->info.format = newinfo.format;
+                receivers[i]->info.usage = newinfo.usage;
+                receivers[i]->info.bind_flags = newinfo.bind_flags;
+                receivers[i]->info.resource_size = newinfo.resource_size;
+                if(receivers[i]->info.type){
+                    receivers[i]->info.old_opaque_fd = receivers[i]->info.opaque_fd;
+                    receivers[i]->info.opaque_fd = newinfo.opaque_fd;
                 }
+                else
+                    receivers[i]->info.vk_image = newinfo.vk_image;
+                InterlockedExchange((volatile LONG *)receivers[i]->info.changed, 1);
             }
         }
         SPOUTDXTOC_NAMELIST new_list = {0};
