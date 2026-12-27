@@ -924,16 +924,6 @@ static struct source_info get_receiver_info_kmt (struct receiver *receiver) {
 
     TRACE("Share handle opened: 0x%lx -> 0x%lx\n",  ret.kmt_handle, HandleToLong(memhandle));
 
-    Sleep(50);
-
-    TRACE("Update DX Texture\n");
-    if (!SpoutDXToCUpdateDXTexture(spout, &info)) {
-        WARN("Failed to update DX texture\n");
-        ret.flags = TEXTURE_INVALID;
-        NtClose(memhandle);
-        return ret;
-    }
-
     if (!get_shared_metadata(memhandle, &metadata, sizeof(metadata), &ret_size)) {
         TRACE("-> metadata failed\n");
         goto no_metadata;
@@ -1140,7 +1130,6 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
-//TODO: fix sometimes on re-negotiation, the frame freezes
 //TODO: fix sometimes on re-negotiation that needs re-initialization, the whole process crashes at SpoutDXToCGetMetaData
 //TODO: fix sometimes on re-negotiation that needs re-initialization, spout sender translation path gets mixed up and gets translated back into spout receiver
 static struct receiver *find_receiver(const char *name) {
@@ -1233,6 +1222,8 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                 //signalling to unix side that re-negotiation is necessary.
                 //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
                 //TODO: make it based on spout2 signal
+                Sleep(300);
+                SpoutDXToCUpdateDXTexture(receivers[i]->spout, &info);
                 struct source_info newinfo = get_receiver_info(receivers[i]);
                 if(newinfo.flags != TEXTURE_UPDATED)
                     continue;
@@ -1328,7 +1319,7 @@ static const char *PE_getenv(int var) {
     return params.val;
 }
 static DWORD WINAPI pwlisthread(void *arg){
-    UNIX_CALL(initpw,NULL);
+   return UNIX_CALL(initpw,NULL);
 }
 
 static void WINAPI ServiceMain(DWORD argc, LPWSTR *argv) {

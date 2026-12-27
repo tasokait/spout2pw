@@ -1592,8 +1592,9 @@ static void producer_reneg(void *data){
 
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
-    context->buffer_configured = true;
-    status = pw_stream_update_params(context->stream, params, 1);
+    if((status = pw_stream_update_params(context->stream, params, 1)) != 0){
+        ERR("could not update the stream with new texture metadata %d\n", status);
+    }
     //TODO: error handle this
 }
 static void producer_on_add_buffer(void *data, struct pw_buffer *buffer){
@@ -1678,7 +1679,9 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                                 SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
                                                 NULL);
 
-        status = pw_stream_update_params(context->stream, params, 1);
+        if((status = pw_stream_update_params(context->stream, params, 1)) != 0){
+            ERR("could not update the stream with new texture metadata %d\n", status);
+        }
         return;
     }
     const struct spa_pod *params[3];
@@ -1699,8 +1702,9 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
                                             SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
                                             SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
                                             SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
-    status = pw_stream_update_params(context->stream, params, 1);
-    //TODO: error handle this
+    if((status = pw_stream_update_params(context->stream, params, 1)) != 0){
+        ERR("could not update the stream with new dma buf fd metadata %d", status);
+    }
 }
 
 static void producer_on_remove_buffer(void *data, struct pw_buffer *buffer){
