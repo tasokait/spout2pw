@@ -801,10 +801,11 @@ static DWORD WINAPI receiver_thread(void *arg) {
     };
 
     TRACE("Receiver thread starting for %s, Creating source\n", receiver->name);
-    if(UNIX_CALL(create_source, &params) != STATUS_SUCCESS){
+    NTSTATUS status = UNIX_CALL(create_source, &params);
+    if(status != STATUS_SUCCESS){
         InterlockedExchange((volatile LONG *)receiver->info.ready, -1);
-        ERR("could not create the receiver's pipewire producer\n");
-        return STATUS_UNSUCCESSFUL;
+        ERR("could not create the receiver's pipewire producer 0x%lx\n", status);
+        return status;
     }
     return STATUS_SUCCESS;
 }

@@ -86,6 +86,7 @@ struct producer_ctx {
     struct pw_core *core;
     struct spa_source *reneg_event;
     struct spa_source *quit_event;
+    struct spa_hook listener;
 
     //DXVK does not advertise VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT on shared vulkan objects, so driver metadata is not possible to be exported to do true no-copy
     struct vkctx vk;
@@ -1969,9 +1970,12 @@ static NTSTATUS create_source(void *args){
             goto free_source;
         }
     }
+
     context->loop = pw_main_loop_new(NULL);
     TRACE("created new pw loop\n");
-    context->context = pw_context_new(pw_main_loop_get_loop(context->loop), NULL, 0);
+    struct pw_properties *p = pw_properties_new("context.num-data-loops", "0",
+                                                "module.rt", "false", NULL);
+    context->context = pw_context_new(pw_main_loop_get_loop(context->loop), p, 0);
     TRACE("created new pw context\n");
     context->core = pw_context_connect(context->context, NULL, 0);
     TRACE("created new pw core\n");
@@ -1999,7 +2003,8 @@ static NTSTATUS create_source(void *args){
         .remove_buffer = producer_on_remove_buffer,
         .process = producer_on_process,
     };
-    context->stream = pw_stream_new_simple(pw_main_loop_get_loop(context->loop),src_params->sender_name ,props,&events, context);
+    context->stream = pw_stream_new(context->core, src_params->sender_name, props);
+    pw_stream_add_listener(context->stream, &context->listener, &events, context);
     TRACE("created new pw stream\n");
 
     uint8_t buffer[1024];
@@ -2039,12 +2044,14 @@ static NTSTATUS create_source(void *args){
     free_stream:
     TRACE("Flagging to PE side that teardown is about to happen\n");
     __atomic_exchange_n(context->info->ready, -1, __ATOMIC_ACQ_REL);
-    TRACE("tearing the producer down");
+    TRACE("tearing the producer down\n");
     pw_stream_destroy(context->stream);
     context->stream = NULL;
-
+    pw_core_disconnect(context->core);
+    pw_context_destroy(context->context);
     pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->reneg_event);
     pw_loop_destroy_source(pw_main_loop_get_loop(context->loop), context->quit_event);
+    pw_main_loop_destroy(context->loop);
 
     TRACE("freeing gpu resource\n");
     vkDeviceWaitIdle(context->vk.device);
@@ -2068,10 +2075,6 @@ static NTSTATUS create_source(void *args){
         context->info->opaque_fd = -1;
     }
 
-    TRACE("destroying pipewire resources\n");
-    pw_core_disconnect(context->core);
-    pw_context_destroy(context->context);
-    pw_main_loop_destroy(context->loop);
     context->info = NULL;
 
     free_source:
