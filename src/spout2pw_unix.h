@@ -53,7 +53,7 @@ typedef enum {
 
 WINE_DEFAULT_DEBUG_CHANNEL(spout2pw);
 
-typedef enum {WINE_VER_CHECK, DRIVER_LEGACY_CHECK} env_check;
+typedef enum {WINE_VER_CHECK, DRIVER_LEGACY_CHECK, SLEEP_DURATION_CHECK} env_check;
 
 struct source_info {
     uint64_t resource_size;

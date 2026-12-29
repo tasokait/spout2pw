@@ -50,6 +50,7 @@
 static struct startup_params startup_params = {0};
 char *wine_ver;
 char *driver_legacy;
+char *sleep_dur;
 
 struct vkctx{
     VkDevice device;
@@ -2101,6 +2102,7 @@ static NTSTATUS destroy_source(void *args) {
 __attribute__((constructor)) static void initenv(){
     wine_ver = getenv("SPOUT2PW_WINE_BACKWARDS");
     driver_legacy = getenv("SPOUT2PW_LEGACY_DRIVER");
+    sleep_dur = getenv("SPOUT2PW_SLEEP_DURATION");
 }
 
 static NTSTATUS _getenv(void *args) {
@@ -2114,6 +2116,8 @@ static NTSTATUS _getenv(void *args) {
         case DRIVER_LEGACY_CHECK:
             params->val = driver_legacy;
             break;
+        case SLEEP_DURATION_CHECK:
+            params->val = sleep_dur;
         default:
             params->val = 0;
             return STATUS_INVALID_PARAMETER;

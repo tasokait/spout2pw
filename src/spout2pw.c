@@ -38,6 +38,7 @@ static struct spout_list{
 static DWORD WINAPI sendernames_thread(void *arg);
 
 static bool do_restart = false;
+static int sleep_dur = 350;
 
 #define IOCTL_SHARED_GPU_RESOURCE_GET_UNIX_RESOURCE                            \
     CTL_CODE(FILE_DEVICE_VIDEO, 3, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -1223,7 +1224,7 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                 //signalling to unix side that re-negotiation is necessary.
                 //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
                 //TODO: make it based on spout2 signal
-                Sleep(350);
+                Sleep(sleep_dur);
                 if(!SpoutDXToCUpdateDXTexture(receivers[i]->spout, &info))
                     continue;
                 struct source_info newinfo = get_receiver_info(receivers[i]);
@@ -1405,6 +1406,10 @@ restart:
             create_spout_sender = ABI_create_spout_sender;
         }
     }
+    const char* sleep_check = PE_getenv(SLEEP_DURATION_CHECK);
+    int sleep_duration = atoi(sleep_check);
+    if(sleep_duration)
+        sleep_dur = sleep_duration;
 
     starting:
     // NOTE: There is no point continuing if it is.
