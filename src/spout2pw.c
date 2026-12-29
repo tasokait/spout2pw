@@ -69,6 +69,7 @@ struct receiver_create {
 
 struct receiver **receivers;
 size_t num_receivers = 0;
+bool *receiver_accepted;
 
 struct shared_resource_open {
     uintptr_t kmt_handle;
@@ -1130,7 +1131,6 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
-//TODO: fix sometimes on re-negotiation that needs re-initialization, the whole process crashes at SpoutDXToCGetMetaData
 //TODO: fix sometimes on re-negotiation that needs re-initialization, spout sender translation path gets mixed up and gets translated back into spout receiver
 static struct receiver *find_receiver(const char *name) {
     for (uint32_t i = 0; i < num_receivers; i++)
@@ -1163,12 +1163,12 @@ free:
     free((void *)receiver->info.ready);
     free(receiver);
 }
-static void add_receiver(const char *name) {
+static int add_receiver(const char *name) {
     SPOUTDXTOC_RECEIVER *spout = NULL;
     spout = SpoutDXToCNewReceiver(name);
     if (!spout) {
         TRACE("Failed to create receiver for %s\n", name);
-        return;
+        return 1;
     }
     struct receiver *receiver = calloc(1, sizeof(struct receiver));
 
@@ -1197,9 +1197,10 @@ static void add_receiver(const char *name) {
         ERR("initialization of corresponding pipewire producer have been failed\n");
         goto err_close;
     }
-    return;
+    return 0;
     err_close:
     free_receiver(receiver);
+    return 1;
 }
 
 static void remove_receiver(struct receiver *receiver) {
@@ -1222,8 +1223,9 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                 //signalling to unix side that re-negotiation is necessary.
                 //this kills the need to switch between unix and PE sides constantly, each thread does its own thing and they signal to each other what needs to happen.
                 //TODO: make it based on spout2 signal
-                Sleep(300);
-                SpoutDXToCUpdateDXTexture(receivers[i]->spout, &info);
+                Sleep(350);
+                if(!SpoutDXToCUpdateDXTexture(receivers[i]->spout, &info))
+                    continue;
                 struct source_info newinfo = get_receiver_info(receivers[i]);
                 if(newinfo.flags != TEXTURE_UPDATED)
                     continue;
@@ -1265,12 +1267,17 @@ static DWORD WINAPI sendernames_thread(void *arg) {
                 remove_receiver(receiver);
             }
         }
-
+        if(added.count > 0)
+            receiver_accepted = calloc(added.count, sizeof(bool));
         for (uint32_t i = 0; i < added.count; i++) {
             TRACE("New sender: %s\n", added.list[i]);
-            add_receiver(added.list[i]);
+            receiver_accepted[i] = add_receiver(added.list[i]);
         }
-
+        if(added.count > 0){
+            SpoutDXToCFilterNames(&spouts.list, &added, receiver_accepted);
+            free(receiver_accepted);
+            receiver_accepted = NULL;
+        }
         SpoutDXToCNamelistClear(&spouts.list);
         SpoutDXToCNamelistClear(&added);
         SpoutDXToCNamelistClear(&removed);
