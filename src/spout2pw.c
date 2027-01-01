@@ -1132,7 +1132,12 @@ static struct source_info get_receiver_info_ABI (struct receiver *receiver) {
 }
 
 //TODO: make change flags on SPOUTDXTOC for texture change, if anything changes, it reports with flags, that way you know what exactly have changed and can mitigate based on that
-//TODO: fix sometimes on re-negotiation that needs re-initialization, spout sender translation path gets mixed up and gets translated back into spout receiver
+static NTSTATUS WINAPI HoldFps(void *args, ULONG size){
+    struct receiver_params *params = args;
+    struct receiver *receiver = params->receiver;
+    SpoutDXToCHoldingOnReceiver(receiver->spout, receiver->info.nfps);
+    return STATUS_SUCCESS;
+}
 static struct receiver *find_receiver(const char *name) {
     for (uint32_t i = 0; i < num_receivers; i++)
         if (!strcmp(receivers[i]->name, name))
@@ -1162,6 +1167,7 @@ free:
     free(receiver->name);
     free((void *)receiver->info.changed);
     free((void *)receiver->info.ready);
+    free((void *)receiver->info.is_driver);
     free(receiver);
 }
 static int add_receiver(const char *name) {
@@ -1184,9 +1190,11 @@ static int add_receiver(const char *name) {
     struct source_info new_info = get_receiver_info(receiver);
     new_info.changed = calloc(1,sizeof(uint32_t));
     new_info.ready = calloc(1,sizeof(uint32_t));
+    new_info.is_driver = calloc(1,sizeof(uint32_t));
     WARN("PE after alloc: changed=%p\n", new_info.changed);
     InterlockedExchange((volatile LONG *)new_info.changed, 0);
     InterlockedExchange((volatile LONG *)new_info.ready, 0);
+    InterlockedExchange((volatile LONG *)new_info.is_driver, 0);
     receiver->info = new_info;
     if (new_info.flags != TEXTURE_UPDATED)
         goto err_close;
@@ -1219,6 +1227,9 @@ static DWORD WINAPI sendernames_thread(void *arg) {
         //TRACE("sender check\n");
 
         for (uint32_t i = 0; i < num_receivers; i++){
+            if(InterlockedCompareExchange((volatile LONG *)receivers[i]->info.is_driver, 0, 0)){
+                UNIX_CALL(producer_trigger_frame, receivers[i]->info.ret_source);
+            }
             SPOUTDXTOC_SENDERINFO info;
             if (SpoutDXToCGetSenderInfo(receivers[i]->spout, &info, &vkchangexpect) && info.changed) {
                 //signalling to unix side that re-negotiation is necessary.
@@ -1423,6 +1434,7 @@ restart:
     struct startup_params params = {
         .create_spout_sender = (UINT_PTR)create_spout_sender,
         .destroy_spout_sender = (UINT_PTR)destroy_spout_sender,
+        .holding_fps = (UINT_PTR)HoldFps,
         .error_msg = NULL,
     };
 

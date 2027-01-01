@@ -88,6 +88,8 @@ struct producer_ctx {
     struct spa_source *reneg_event;
     struct spa_source *quit_event;
     struct spa_hook listener;
+    struct spa_source *reconnect_event;
+    struct spa_source *frame_event;
 
     //DXVK does not advertise VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT on shared vulkan objects, so driver metadata is not possible to be exported to do true no-copy
     struct vkctx vk;
@@ -1541,6 +1543,37 @@ static int import_texture(struct producer_ctx *context) {
     vkFreeMemory(context->vk.device, context->vk.dxmemory, NULL);
     return -EINVAL;
 }
+
+static const struct spa_pod *producer_format_builder(struct producer_ctx *context, struct spa_pod_builder *buffer, const struct spa_fraction *fixed){
+    struct spa_pod_frame frame;
+    struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
+
+    spa_pod_builder_push_object(buffer, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(buffer,
+                        SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                        SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                        SPA_FORMAT_VIDEO_format,   SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
+                        SPA_FORMAT_VIDEO_modifier, SPA_POD_Long(context->info->modifier),
+                        SPA_FORMAT_VIDEO_size,     SPA_POD_Rectangle(&size),
+                        0);
+
+    if (fixed) {
+        spa_pod_builder_add(buffer, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(fixed), 0);
+    } else if ((int)context->info->fps == -1) {
+        struct spa_pod_frame frame_choice;
+        spa_pod_builder_prop(buffer, SPA_FORMAT_VIDEO_framerate, SPA_POD_PROP_FLAG_DONT_FIXATE);
+        spa_pod_builder_push_choice(buffer, &frame_choice, SPA_CHOICE_Range, 0);
+        spa_pod_builder_fraction(buffer, 60, 1);
+        spa_pod_builder_fraction(buffer, 0, 1);
+        spa_pod_builder_fraction(buffer, 1000, 1);
+        spa_pod_builder_pop(buffer, &frame_choice);
+    } else {
+        struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
+        spa_pod_builder_add(buffer, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps), 0);
+    }
+    return spa_pod_builder_pop(buffer, &frame);
+}
+
 static void producer_reneg(void *data){
     struct producer_ctx *context = (struct producer_ctx*) data;
 
@@ -1578,18 +1611,8 @@ static void producer_reneg(void *data){
     uint8_t buffer[1024];
     struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     const struct spa_pod *params[1];
-    struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
-    struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
 
-    params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                            SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                            SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                            SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
-                                            SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
-                                            SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
-                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
-                                            NULL);
+    params[0] = producer_format_builder(context, &pw_buffer, NULL);
 
     TRACE("writing volatile memory back to 0\n");
     __atomic_exchange_n(context->info->changed, 0, __ATOMIC_ACQ_REL);
@@ -1653,38 +1676,67 @@ static void producer_on_stream_param_changed(void *data, uint32_t id, const stru
 
     if (!param || id != SPA_PARAM_Format)
         return;
-
     struct spa_video_info_raw info;
+    struct spa_fraction target = SPA_FRACTION(0, 1);
+    uint32_t n = 0, choice = SPA_CHOICE_None;
+    bool need_driver = false;
+
+    if ((int)context->info->fps == -1) {
+        const struct spa_pod_prop *prop =
+        spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_framerate);
+        if (!prop)
+            goto continue_format;
+        struct spa_pod *buffer = spa_pod_get_values(&prop->value, &n, &choice);
+        if (buffer->type != SPA_TYPE_Fraction || n < 1)
+            goto continue_format;
+        struct spa_fraction *fps = SPA_POD_BODY(buffer);
+
+        target = fps[0];
+        if(!fps[0].num)
+            goto decided;
+
+        context->info->nfps = (double)fps[0].num / (double)fps[0].denom;
+
+        struct receiver_params params = {
+            .dispatch = {.callback = startup_params.holding_fps},
+            .receiver = context->receiver,
+        };
+        void *ret_ptr = NULL;
+        ULONG ret_len = 0;
+        KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr,&ret_len);
+
+        if(choice == SPA_CHOICE_Range && n >= 3 && fps[0].num == 60 && fps[0].denom == 1 && fps[1].num == 0 && fps[2].num == 1000 && fps[2].denom == 1)
+            target = SPA_FRACTION(0, 1);
+
+        decided:
+        need_driver = target.num == 0;
+    }
+
+    if (need_driver != __atomic_load_n(context->info->is_driver, __ATOMIC_ACQUIRE)) {
+        __atomic_exchange_n(context->info->is_driver, need_driver, __ATOMIC_ACQ_REL);
+        pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->reconnect_event);
+        return;
+    }
+
+    if (choice != SPA_CHOICE_None) {
+        uint8_t buffer[2048];
+        struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+        const struct spa_pod *params[2];
+        params[0] = producer_format_builder(context, &pw_buffer, &target);
+        params[1] = producer_format_builder(context, &pw_buffer, NULL);
+        pw_stream_update_params(context->stream, params, 2);
+        return;
+    }
+
+    continue_format:
     if(spa_format_video_raw_parse(param, &info) < 0 || (context->buffer_configured && context->format.format == info.format && context->format.size.width == info.size.width && context->format.size.height == info.size.height && context->format.framerate.num == info.framerate.num && context->format.framerate.denom == info.framerate.denom && context->format.modifier == info.modifier))
         return;
 
     int status;
     context->format = info;
-
-    const struct spa_pod_prop *mod_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
-
     uint8_t buffer[1024];
     struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    if(mod_prop && (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)){
-        const struct spa_pod *params[1];
-        struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
-        struct spa_fraction fps   = SPA_FRACTION(context->info->fps, 1);
 
-        params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                                SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                                SPA_FORMAT_mediaType,       SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                                SPA_FORMAT_mediaSubtype,    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                                SPA_FORMAT_VIDEO_format,    SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
-                                                SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
-                                                SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&size),
-                                                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
-                                                NULL);
-
-        if((status = pw_stream_update_params(context->stream, params, 1)) != 0){
-            ERR("could not update the stream with new texture metadata %d\n", status);
-        }
-        return;
-    }
     const struct spa_pod *params[3];
     params[0] = spa_pod_builder_add_object(&pw_buffer,
                                             SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
@@ -1770,6 +1822,40 @@ static void producer_on_process(void *data){
 
     int res = pw_stream_queue_buffer(context->stream, pw_buffer);
     //TODO: make a debug compiling mode and error handle this only in debug compiling, for optimization
+}
+
+static void producer_reconnect(void *data, uint64_t count) {
+    struct producer_ctx *context = data;
+
+    pw_stream_disconnect(context->stream);
+    context->buffer = NULL;
+    context->buffer_configured = false;
+    context->is_streaming = false;
+    spa_zero(context->format);
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[1] = { producer_format_builder(context, &pw_buffer, NULL) };
+    enum pw_stream_flags flags = PW_STREAM_FLAG_ALLOC_BUFFERS;
+
+    if (__atomic_load_n(context->info->is_driver, __ATOMIC_ACQUIRE))
+        flags |= PW_STREAM_FLAG_DRIVER;
+
+    if (pw_stream_connect(context->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) != 0) {
+        ERR("producer reconnect failed\n");
+        pw_main_loop_quit(context->loop);
+    }
+}
+static void producer_trigger(void *data, uint64_t count){
+    struct producer_ctx *context = data;
+    if (__atomic_load_n(context->info->is_driver, __ATOMIC_ACQUIRE) && context->is_streaming && pw_stream_is_driving(context->stream))
+        pw_stream_trigger_process(context->stream);
+}
+
+static NTSTATUS producer_trigger_frame(void *args) {
+    struct producer_ctx *context = args;
+    pw_loop_signal_event(pw_main_loop_get_loop(context->loop), context->frame_event);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS startup(void *args) {
@@ -1949,7 +2035,6 @@ static NTSTATUS create_source(void *args){
     context->vk.dximage = NULL;
     context->vk.dxmemory = NULL;
 
-    //src_params->ret_source = context;
     if(create_vkdevice(&context->vk) != STATUS_SUCCESS){
         res = STATUS_NO_MEDIA;
         ERR("creating vulkan device failed\n");
@@ -2012,31 +2097,26 @@ static NTSTATUS create_source(void *args){
     pw_stream_add_listener(context->stream, &context->listener, &events, context);
     TRACE("created new pw stream\n");
 
-    uint8_t buffer[1024];
-    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer,sizeof(buffer));
-    const struct spa_pod *params[1];
+    struct pw_loop *loop = pw_main_loop_get_loop(context->loop);
+    context->reconnect_event = pw_loop_add_event(loop, producer_reconnect, context);
+    context->frame_event = pw_loop_add_event(loop, producer_trigger, context);
 
-    struct spa_rectangle size = SPA_RECTANGLE(context->info->width, context->info->height);
-    struct spa_fraction fps = SPA_FRACTION(context->info->fps, 1);
-
-    params[0] = spa_pod_builder_add_object(&pw_buffer,
-                                            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-                                            SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                                            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                                            SPA_FORMAT_VIDEO_format, SPA_POD_Id(vk_to_spa(dx_to_vkformat(context->info->format))),
-                                            SPA_FORMAT_VIDEO_modifier,  SPA_POD_Long(context->info->modifier),
-                                            SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
-                                            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps),
-                                            NULL);
-    int status = pw_stream_connect(context->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_ALLOC_BUFFERS), params, 1);
-    if(status != 0){
-        res = STATUS_CONNECTION_INVALID;
-        ERR("pipewire producer node connection status failed %i",status);
-        goto free_stream;
-    }
     TRACE("created new pw stream connect state\n");
     context->reneg_event = pw_loop_add_idle(pw_main_loop_get_loop(context->loop), false, producer_reneg, context);
     context->quit_event = pw_loop_add_event(pw_main_loop_get_loop(context->loop), producer_quit, context);
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder pw_buffer = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[1];
+    params[0] = producer_format_builder(context, &pw_buffer, NULL);
+
+    int status = pw_stream_connect(context->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+                                   PW_STREAM_FLAG_ALLOC_BUFFERS, params, 1);
+    if (status != 0) {
+        res = STATUS_CONNECTION_INVALID;
+        ERR("pipewire producer node connection status failed %i", status);
+        goto free_stream;
+    }
 
     TRACE("Flagging to PE side that everything is ready\n");
     context->info->ret_source = context;
@@ -2234,7 +2314,7 @@ static NTSTATUS get_d3dkmt_reqid(void *args) {
 const unixlib_entry_t __wine_unix_call_funcs[] = {
     _getenv, startup, create_source,
     destroy_source, initpw,
-    get_d3dkmt_reqid,
+    get_d3dkmt_reqid, producer_trigger_frame,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
@@ -2242,7 +2322,7 @@ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
     _getenv, startup, create_source,
     destroy_source, initpw,
-    get_d3dkmt_reqid,
+    get_d3dkmt_reqid, producer_trigger_frame,
 };
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
 

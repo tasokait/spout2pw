@@ -60,6 +60,7 @@ struct source_info {
     uint32_t flags;
     uint32_t width;
     uint32_t height;
+    uint32_t nfps;
     uint32_t fps;
     uint32_t format;
     uint32_t usage;
@@ -73,6 +74,7 @@ struct source_info {
     uintptr_t kmt_handle;
     volatile uint32_t *changed; //for signaling to unix side if the texture is changed
     volatile uint32_t *ready; //flag for loop is started and also errors
+    volatile uint32_t *is_driver;
     uint64_t vk_image;
     UINT type; //1 means using fd import and 0 means dxvk interop, I rather keep it unsigned int, so if any other type needed to be added, we can just add a typedef enum for it.
     void *ret_source;
@@ -103,6 +105,7 @@ struct pw_consumer_shared{
 struct startup_params {
     UINT64 create_spout_sender;
     UINT64 destroy_spout_sender;
+    UINT64 holding_fps;
     char *error_msg;
 };
 
@@ -129,6 +132,7 @@ enum spout2pw_funcs {
     unix_destroy_source,
     unix_initpw,
     unix_get_d3dkmt_reqid,
+    unix_producer_trigger_frame,
     unix_funcs_count
 };
 
